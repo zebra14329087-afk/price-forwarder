@@ -12,7 +12,6 @@
                           (повторно за день не шлёт, но если прайс снова
                           изменили — перешлёт новую версию)
   👀 Проверить          – показать, что будет переслано, ничего не отправляя
-  🔁 Переслать всё заново – всё сегодняшнее, даже уже отправленное
   🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
                           «📦 Переслать свежие» отправит всё сегодняшнее
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
@@ -178,14 +177,13 @@ async def forward_batch(target, entity, title: str, msgs) -> int:
 
 
 async def run(mode: str, progress=None) -> str:
-    """mode: 'fresh' — новое за сегодня, 'all' — всё сегодняшнее, 'check' — только показать."""
+    """mode: 'fresh' — переслать новое за сегодня, 'check' — только показать."""
     now = datetime.now(TZ)
     today = now.date().isoformat()
     day_start_utc = datetime.combine(now.date(), time.min, tzinfo=TZ).astimezone(timezone.utc)
 
     state = load_json(STATE_FILE, {})
     sent = set(state.get("keys", [])) if state.get("date") == today else set()
-    skip_sent = mode != "all"
 
     folder_title, peers = await current_folder()
     special = set(settings().get("special", []))
@@ -208,8 +206,7 @@ async def run(mode: str, progress=None) -> str:
             msgs = await all_messages(entity)   # особый канал: всё целиком, каждый раз
         else:
             msgs = await fresh_messages(entity, day_start_utc)
-            if skip_sent:
-                msgs = [m for m in msgs if msg_key(chat_id, m) not in sent]
+            msgs = [m for m in msgs if msg_key(chat_id, m) not in sent]
         if not msgs:
             continue
         if getattr(entity, "noforwards", False):
@@ -231,8 +228,8 @@ async def run(mode: str, progress=None) -> str:
     if lines:
         text += "\n\n" + "\n".join(lines)
     else:
-        text += "\n\nСвежих прайсов нет." + ("" if mode == "all" else
-                                             " (Уже отправленные сегодня не повторяются — «🔁 Переслать всё заново».)")
+        text += ("\n\nСвежих прайсов нет. (Уже отправленные сегодня не повторяются — "
+                 "чтобы отправить их снова, нажмите «🧹 Сбросить память».)")
     if special:
         text += "\n\n⭐ — особый канал, пересылается вся история целиком"
     if restricted:
@@ -246,7 +243,6 @@ async def run(mode: str, progress=None) -> str:
 # ======================= бот-пульт =======================
 BTN_FRESH = "📦 Переслать свежие"
 BTN_CHECK = "👀 Проверить"
-BTN_ALL = "🔁 Переслать всё заново"
 BTN_FOLDER = "📁 Выбрать папку"
 BTN_STATUS = "ℹ️ Статус"
 BTN_SPECIAL = "⭐ Особые каналы"
@@ -254,9 +250,9 @@ BTN_RESET = "🧹 Сбросить память"
 
 KEYBOARD = [
     [Button.text(BTN_FRESH, resize=True)],
-    [Button.text(BTN_CHECK), Button.text(BTN_ALL)],
+    [Button.text(BTN_CHECK), Button.text(BTN_RESET)],
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
-    [Button.text(BTN_RESET), Button.text(BTN_STATUS)],
+    [Button.text(BTN_STATUS)],
 ]
 
 
@@ -275,7 +271,6 @@ async def on_start(event):
         "Привет! Я пересылаю свежие прайсы поставщиков боту-парсеру.\n\n"
         f"{BTN_FRESH} — отправить то, что поставщики выложили или изменили сегодня\n"
         f"{BTN_CHECK} — показать, что будет отправлено, ничего не отправляя\n"
-        f"{BTN_ALL} — отправить всё сегодняшнее, даже то, что уже отправлял\n"
         f"{BTN_FOLDER} — выбрать папку с чатами поставщиков\n"
         f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
         f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
@@ -312,8 +307,8 @@ async def special_menu():
         rows.append([Button.inline(f"{mark} {title}"[:60], data=f"sp:{cid}".encode())])
     rows.append([Button.inline("✅ Готово", data=b"sp:done")])
     text = ("Нажмите на канал, чтобы отметить его ⭐ или снять отметку.\n\n"
-            "Из каналов со ⭐ при каждом нажатии «📦 Переслать свежие» и "
-            "«🔁 Переслать всё заново» пересылается ВСЯ история целиком.")
+            "Из каналов со ⭐ при каждом нажатии «📦 Переслать свежие» "
+            "пересылается ВСЯ история целиком.")
     return text, rows
 
 
@@ -397,8 +392,8 @@ async def on_button(event):
             f"Часовой пояс: {TZ.key}",
             buttons=KEYBOARD,
         )
-    elif text in (BTN_FRESH, BTN_CHECK, BTN_ALL):
-        mode = {BTN_FRESH: "fresh", BTN_CHECK: "check", BTN_ALL: "all"}[text]
+    elif text in (BTN_FRESH, BTN_CHECK):
+        mode = "fresh" if text == BTN_FRESH else "check"
         if run_lock.locked():
             await event.respond("⏳ Уже выполняется, подождите…")
             return
