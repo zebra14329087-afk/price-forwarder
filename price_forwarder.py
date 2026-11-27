@@ -13,6 +13,8 @@
                           изменили — перешлёт новую версию)
   👀 Проверить          – показать, что будет переслано, ничего не отправляя
   🔁 Переслать всё заново – всё сегодняшнее, даже уже отправленное
+  🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
+                          «📦 Переслать свежие» отправит всё сегодняшнее
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
@@ -248,12 +250,13 @@ BTN_ALL = "🔁 Переслать всё заново"
 BTN_FOLDER = "📁 Выбрать папку"
 BTN_STATUS = "ℹ️ Статус"
 BTN_SPECIAL = "⭐ Особые каналы"
+BTN_RESET = "🧹 Сбросить память"
 
 KEYBOARD = [
     [Button.text(BTN_FRESH, resize=True)],
     [Button.text(BTN_CHECK), Button.text(BTN_ALL)],
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
-    [Button.text(BTN_STATUS)],
+    [Button.text(BTN_RESET), Button.text(BTN_STATUS)],
 ]
 
 
@@ -275,6 +278,7 @@ async def on_start(event):
         f"{BTN_ALL} — отправить всё сегодняшнее, даже то, что уже отправлял\n"
         f"{BTN_FOLDER} — выбрать папку с чатами поставщиков\n"
         f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
+        f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
         f"{BTN_STATUS} — текущие настройки",
         buttons=KEYBOARD,
     )
@@ -332,6 +336,24 @@ async def on_special_toggle(event):
     await event.edit(text, buttons=rows)
 
 
+def sent_today_count() -> int:
+    state = load_json(STATE_FILE, {})
+    if state.get("date") != datetime.now(TZ).date().isoformat():
+        return 0
+    return len(state.get("keys", []))
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^reset:(yes|no)$"))
+@owner_only
+async def on_reset(event):
+    if event.pattern_match.group(1) == b"yes":
+        STATE_FILE.unlink(missing_ok=True)
+        await event.edit("🧹 Память сброшена. Следующее «📦 Переслать свежие» "
+                         "отправит все сегодняшние сообщения заново.")
+    else:
+        await event.edit("Отменено, память не тронута.")
+
+
 @bot.on(events.CallbackQuery(pattern=rb"^folder:(\d+)$"))
 @owner_only
 async def on_folder_chosen(event):
@@ -350,6 +372,14 @@ async def on_button(event):
     text = (event.raw_text or "").strip()
     if text == BTN_FOLDER:
         await send_folder_choice(event)
+    elif text == BTN_RESET:
+        await event.respond(
+            f"Сегодня уже переслано сообщений: {sent_today_count()}.\n"
+            "Сбросить память? Тогда при следующем «📦 Переслать свежие» "
+            "бот снова отправит ВСЕ сегодняшние сообщения.",
+            buttons=[[Button.inline("✅ Да, сбросить", data=b"reset:yes"),
+                      Button.inline("❌ Отмена", data=b"reset:no")]],
+        )
     elif text == BTN_SPECIAL:
         try:
             menu_text, rows = await special_menu()
