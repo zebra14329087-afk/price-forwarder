@@ -14,6 +14,7 @@
   👀 Проверить          – показать, что будет переслано, ничего не отправляя
   🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
                           «📦 Переслать свежие» отправит всё сегодняшнее
+  🚫 Исключения        – каналы, которые НЕ пересылаются вообще
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
@@ -187,6 +188,7 @@ async def run(mode: str, progress=None) -> str:
 
     folder_title, peers = await current_folder()
     special = set(settings().get("special", []))
+    excluded = set(settings().get("excluded", []))
     target = await user.get_input_entity(PARSER_BOT)
 
     total, lines, restricted = 0, [], []
@@ -198,6 +200,8 @@ async def run(mode: str, progress=None) -> str:
             continue
         title = utils.get_display_name(entity) or str(entity.id)
         chat_id = utils.get_peer_id(entity)
+        if chat_id in excluded:
+            continue  # канал в исключениях
         if progress:
             await progress(f"🔄 {i}/{len(peers)}: {title}")
 
@@ -232,6 +236,8 @@ async def run(mode: str, progress=None) -> str:
                  "чтобы отправить их снова, нажмите «🧹 Сбросить память».)")
     if special:
         text += "\n\n⭐ — особый канал, пересылается вся история целиком"
+    if excluded:
+        text += f"\n🚫 Исключено из пересылки каналов: {len(excluded)}"
     if restricted:
         text += ("\n\n⚠️ В этих чатах запрещена пересылка, текст отправлен копией "
                  "с подписью «Переслано от: …»: " + ", ".join(restricted))
@@ -247,12 +253,13 @@ BTN_FOLDER = "📁 Выбрать папку"
 BTN_STATUS = "ℹ️ Статус"
 BTN_SPECIAL = "⭐ Особые каналы"
 BTN_RESET = "🧹 Сбросить память"
+BTN_EXCLUDE = "🚫 Исключения"
 
 KEYBOARD = [
     [Button.text(BTN_FRESH, resize=True)],
     [Button.text(BTN_CHECK), Button.text(BTN_RESET)],
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
-    [Button.text(BTN_STATUS)],
+    [Button.text(BTN_EXCLUDE), Button.text(BTN_STATUS)],
 ]
 
 
@@ -273,6 +280,7 @@ async def on_start(event):
         f"{BTN_CHECK} — показать, что будет отправлено, ничего не отправляя\n"
         f"{BTN_FOLDER} — выбрать папку с чатами поставщиков\n"
         f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
+        f"{BTN_EXCLUDE} — каналы, которые не пересылаются вообще\n"
         f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
         f"{BTN_STATUS} — текущие настройки",
         buttons=KEYBOARD,
@@ -291,10 +299,24 @@ async def send_folder_choice(event):
     await event.respond("Выберите папку с прайсами поставщиков:", buttons=rows)
 
 
-async def special_menu():
-    """Текст и кнопки со всеми чатами папки; ⭐ — особые."""
+# Списки каналов: «особые» (⭐ вся история каждый раз) и «исключения» (🚫 не пересылать).
+LISTS = {
+    "special": ("⭐", "Особые каналы",
+                "Из каналов со ⭐ при каждом нажатии «📦 Переслать свежие» "
+                "пересылается ВСЯ история целиком."),
+    "excluded": ("🚫", "Исключения",
+                 "Каналы с 🚫 не пересылаются вообще, даже если там есть свежие сообщения."),
+}
+OTHER = {"special": "excluded", "excluded": "special"}
+
+
+async def channel_menu(kind: str):
+    """Текст и кнопки со всеми чатами папки; отмеченные — со значком списка."""
+    icon, name, about = LISTS[kind]
     _, peers = await current_folder()
-    special = set(settings().get("special", []))
+    s = settings()
+    marked, other = set(s.get(kind, [])), set(s.get(OTHER[kind], []))
+    other_icon = LISTS[OTHER[kind]][0]
     rows = []
     for peer in peers:
         try:
@@ -303,31 +325,33 @@ async def special_menu():
             continue
         cid = utils.get_peer_id(entity)
         title = utils.get_display_name(entity) or str(cid)
-        mark = "⭐" if cid in special else "▫️"
-        rows.append([Button.inline(f"{mark} {title}"[:60], data=f"sp:{cid}".encode())])
-    rows.append([Button.inline("✅ Готово", data=b"sp:done")])
-    text = ("Нажмите на канал, чтобы отметить его ⭐ или снять отметку.\n\n"
-            "Из каналов со ⭐ при каждом нажатии «📦 Переслать свежие» "
-            "пересылается ВСЯ история целиком.")
+        mark = icon if cid in marked else (other_icon if cid in other else "▫️")
+        rows.append([Button.inline(f"{mark} {title}"[:60], data=f"ch:{kind}:{cid}".encode())])
+    rows.append([Button.inline("✅ Готово", data=f"ch:{kind}:done".encode())])
+    text = f"{icon} {name}\nНажмите на канал, чтобы отметить его {icon} или снять отметку.\n\n{about}"
     return text, rows
 
 
-@bot.on(events.CallbackQuery(pattern=rb"^sp:(-?\d+|done)$"))
+@bot.on(events.CallbackQuery(pattern=rb"^ch:(special|excluded):(-?\d+|done)$"))
 @owner_only
-async def on_special_toggle(event):
-    arg = event.pattern_match.group(1).decode()
+async def on_channel_toggle(event):
+    kind = event.pattern_match.group(1).decode()
+    arg = event.pattern_match.group(2).decode()
+    icon, name, _ = LISTS[kind]
+    s = settings()
     if arg == "done":
-        n = len(settings().get("special", []))
-        await event.edit(f"⭐ Особых каналов: {n}")
+        await event.edit(f"{icon} {name}: {len(s.get(kind, []))}")
         return
     cid = int(arg)
-    special = settings().get("special", [])
-    if cid in special:
-        special.remove(cid)
+    marked, other = s.get(kind, []), s.get(OTHER[kind], [])
+    if cid in marked:
+        marked.remove(cid)
     else:
-        special.append(cid)
-    update_settings(special=special)
-    text, rows = await special_menu()
+        marked.append(cid)
+        if cid in other:
+            other.remove(cid)  # канал не может быть одновременно особым и исключённым
+    update_settings(**{kind: marked, OTHER[kind]: other})
+    text, rows = await channel_menu(kind)
     await event.edit(text, buttons=rows)
 
 
@@ -375,9 +399,9 @@ async def on_button(event):
             buttons=[[Button.inline("✅ Да, сбросить", data=b"reset:yes"),
                       Button.inline("❌ Отмена", data=b"reset:no")]],
         )
-    elif text == BTN_SPECIAL:
+    elif text in (BTN_SPECIAL, BTN_EXCLUDE):
         try:
-            menu_text, rows = await special_menu()
+            menu_text, rows = await channel_menu("special" if text == BTN_SPECIAL else "excluded")
         except RuntimeError as e:
             await event.respond(f"❌ {e}")
             return
@@ -387,6 +411,7 @@ async def on_button(event):
         await event.respond(
             f"📁 Папка: {s.get('folder_title', 'не выбрана')}\n"
             f"⭐ Особых каналов: {len(s.get('special', []))}\n"
+            f"🚫 Исключено каналов: {len(s.get('excluded', []))}\n"
             f"🤖 Бот-парсер: {PARSER_BOT}\n"
             f"🕒 Последний запуск: {s.get('last_run', 'ещё не было')}\n"
             f"Часовой пояс: {TZ.key}",
