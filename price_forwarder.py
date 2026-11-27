@@ -13,6 +13,8 @@
                           изменили — перешлёт новую версию)
   👀 Проверить          – показать, что будет переслано, ничего не отправляя
   🔁 Переслать всё заново – всё сегодняшнее, даже уже отправленное
+  ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
+                          вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
   ℹ️ Статус             – текущие настройки и последний запуск
 
@@ -124,11 +126,20 @@ def msg_key(chat_id: int, m) -> str:
     return f"{chat_id}:{m.id}:{int((m.edit_date or m.date).timestamp())}"
 
 
+def is_text_message(m) -> bool:
+    return m is not None and m.action is None and bool(m.message)
+
+
+async def all_messages(entity):
+    """Вся история чата, от старых к новым (для «особых» каналов)."""
+    return [m async for m in user.iter_messages(entity, reverse=True) if is_text_message(m)]
+
+
 async def fresh_messages(entity, day_start_utc: datetime):
     found = {}
 
     def is_fresh(m) -> bool:
-        if m is None or m.action is not None or not m.message:
+        if not is_text_message(m):
             return False  # служебные и сообщения без текста пропускаем
         if m.date >= day_start_utc:
             return True
@@ -175,6 +186,7 @@ async def run(mode: str, progress=None) -> str:
     skip_sent = mode != "all"
 
     folder_title, peers = await current_folder()
+    special = set(settings().get("special", []))
     target = await user.get_input_entity(PARSER_BOT)
 
     total, lines, restricted = 0, [], []
@@ -189,9 +201,13 @@ async def run(mode: str, progress=None) -> str:
         if progress:
             await progress(f"🔄 {i}/{len(peers)}: {title}")
 
-        msgs = await fresh_messages(entity, day_start_utc)
-        if skip_sent:
-            msgs = [m for m in msgs if msg_key(chat_id, m) not in sent]
+        is_special = chat_id in special
+        if is_special:
+            msgs = await all_messages(entity)   # особый канал: всё целиком, каждый раз
+        else:
+            msgs = await fresh_messages(entity, day_start_utc)
+            if skip_sent:
+                msgs = [m for m in msgs if msg_key(chat_id, m) not in sent]
         if not msgs:
             continue
         if getattr(entity, "noforwards", False):
@@ -206,7 +222,7 @@ async def run(mode: str, progress=None) -> str:
                 await asyncio.sleep(FORWARD_DELAY)
 
         total += len(msgs)
-        lines.append(f"• {title}: {len(msgs)}")
+        lines.append(f"• {'⭐ ' if is_special else ''}{title}: {len(msgs)}")
 
     verb = "Будет переслано" if mode == "check" else "Переслано"
     text = f"📁 {folder_title} · {now:%d.%m %H:%M}\n{verb} сообщений: {total}"
@@ -215,6 +231,8 @@ async def run(mode: str, progress=None) -> str:
     else:
         text += "\n\nСвежих прайсов нет." + ("" if mode == "all" else
                                              " (Уже отправленные сегодня не повторяются — «🔁 Переслать всё заново».)")
+    if special:
+        text += "\n\n⭐ — особый канал, пересылается вся история целиком"
     if restricted:
         text += ("\n\n⚠️ В этих чатах запрещена пересылка, текст отправлен копией "
                  "с подписью «Переслано от: …»: " + ", ".join(restricted))
@@ -229,11 +247,13 @@ BTN_CHECK = "👀 Проверить"
 BTN_ALL = "🔁 Переслать всё заново"
 BTN_FOLDER = "📁 Выбрать папку"
 BTN_STATUS = "ℹ️ Статус"
+BTN_SPECIAL = "⭐ Особые каналы"
 
 KEYBOARD = [
     [Button.text(BTN_FRESH, resize=True)],
     [Button.text(BTN_CHECK), Button.text(BTN_ALL)],
-    [Button.text(BTN_FOLDER), Button.text(BTN_STATUS)],
+    [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
+    [Button.text(BTN_STATUS)],
 ]
 
 
@@ -254,6 +274,7 @@ async def on_start(event):
         f"{BTN_CHECK} — показать, что будет отправлено, ничего не отправляя\n"
         f"{BTN_ALL} — отправить всё сегодняшнее, даже то, что уже отправлял\n"
         f"{BTN_FOLDER} — выбрать папку с чатами поставщиков\n"
+        f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
         f"{BTN_STATUS} — текущие настройки",
         buttons=KEYBOARD,
     )
@@ -269,6 +290,46 @@ async def send_folder_choice(event):
     rows = [[Button.inline(f"{title} ({len(peers)} чатов)", data=f"folder:{fid}".encode())]
             for fid, title, peers in folders]
     await event.respond("Выберите папку с прайсами поставщиков:", buttons=rows)
+
+
+async def special_menu():
+    """Текст и кнопки со всеми чатами папки; ⭐ — особые."""
+    _, peers = await current_folder()
+    special = set(settings().get("special", []))
+    rows = []
+    for peer in peers:
+        try:
+            entity = await user.get_entity(peer)
+        except Exception:
+            continue
+        cid = utils.get_peer_id(entity)
+        title = utils.get_display_name(entity) or str(cid)
+        mark = "⭐" if cid in special else "▫️"
+        rows.append([Button.inline(f"{mark} {title}"[:60], data=f"sp:{cid}".encode())])
+    rows.append([Button.inline("✅ Готово", data=b"sp:done")])
+    text = ("Нажмите на канал, чтобы отметить его ⭐ или снять отметку.\n\n"
+            "Из каналов со ⭐ при каждом нажатии «📦 Переслать свежие» и "
+            "«🔁 Переслать всё заново» пересылается ВСЯ история целиком.")
+    return text, rows
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^sp:(-?\d+|done)$"))
+@owner_only
+async def on_special_toggle(event):
+    arg = event.pattern_match.group(1).decode()
+    if arg == "done":
+        n = len(settings().get("special", []))
+        await event.edit(f"⭐ Особых каналов: {n}")
+        return
+    cid = int(arg)
+    special = settings().get("special", [])
+    if cid in special:
+        special.remove(cid)
+    else:
+        special.append(cid)
+    update_settings(special=special)
+    text, rows = await special_menu()
+    await event.edit(text, buttons=rows)
 
 
 @bot.on(events.CallbackQuery(pattern=rb"^folder:(\d+)$"))
@@ -289,10 +350,18 @@ async def on_button(event):
     text = (event.raw_text or "").strip()
     if text == BTN_FOLDER:
         await send_folder_choice(event)
+    elif text == BTN_SPECIAL:
+        try:
+            menu_text, rows = await special_menu()
+        except RuntimeError as e:
+            await event.respond(f"❌ {e}")
+            return
+        await event.respond(menu_text, buttons=rows)
     elif text == BTN_STATUS:
         s = settings()
         await event.respond(
             f"📁 Папка: {s.get('folder_title', 'не выбрана')}\n"
+            f"⭐ Особых каналов: {len(s.get('special', []))}\n"
             f"🤖 Бот-парсер: {PARSER_BOT}\n"
             f"🕒 Последний запуск: {s.get('last_run', 'ещё не было')}\n"
             f"Часовой пояс: {TZ.key}",
