@@ -16,7 +16,7 @@
                           «📦 Переслать свежие» отправит всё сегодняшнее
   🚫 Исключения        – каналы, которые НЕ пересылаются вообще
   📣 Рассылка          – отправить ваш текст во все группы отдельной папки
-                          (с паузами 25–60 сек между чатами, чтобы не словить бан)
+                          (с паузой ~3 сек между чатами)
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
@@ -70,8 +70,8 @@ TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
 SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "300"))
 FORWARD_DELAY = float(os.environ.get("FORWARD_DELAY", "1.5"))
 # Рассылка: случайная пауза между чатами и лимит рассылок в день (защита аккаунта)
-BC_DELAY_MIN = float(os.environ.get("BROADCAST_DELAY_MIN", "25"))
-BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "60"))
+BC_DELAY_MIN = float(os.environ.get("BROADCAST_DELAY_MIN", "2"))
+BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "3"))
 BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "10"))
 
 SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, последний запуск
@@ -555,11 +555,11 @@ async def bc_got_text(event):
     except RuntimeError as e:
         await event.respond(f"❌ {e}")
         return
-    avg = (BC_DELAY_MIN + BC_DELAY_MAX) / 2 + 4
-    minutes = max(1, round(len(targets) * avg / 60))
+    avg = (BC_DELAY_MIN + BC_DELAY_MAX) / 2 + 1.2
+    seconds = round(len(targets) * avg)
     text = (f"📣 Проверьте перед отправкой\n\n"
             f"Папка: {title}\nГрупп: {len(targets)}\n"
-            f"Займёт примерно {minutes} мин (пауза {BC_DELAY_MIN:.0f}–{BC_DELAY_MAX:.0f} сек между группами)\n"
+            f"Займёт примерно {seconds // 60} мин {seconds % 60} сек (пауза {BC_DELAY_MIN:.0f}–{BC_DELAY_MAX:.0f} сек между группами)\n"
             f"Сегодня рассылок: {bc_today_count()} из {BC_DAILY_LIMIT}")
     if skipped:
         text += "\n\nБудут пропущены: " + ", ".join(skipped)
@@ -593,7 +593,7 @@ async def _bc_run(status):
             pass
         try:
             async with user.action(entity, "typing"):
-                await asyncio.sleep(random.uniform(2, 5))
+                await asyncio.sleep(random.uniform(0.8, 1.5))
             await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
             ok += 1
         except PeerFloodError:
