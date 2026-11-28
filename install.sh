@@ -30,6 +30,9 @@ if [ ! -f "$DIR/.env" ]; then
 else
   echo "Settings already exist ($DIR/.env), keeping them."
 fi
+if ! grep -q '^SERVER_HINT=' "$DIR/.env"; then
+  echo "SERVER_HINT=root@$(hostname -I | awk '{print $1}')" >> "$DIR/.env"
+fi
 
 echo "=== 5/5 Telegram login ==="
 if [ ! -f "$DIR/user.session" ]; then

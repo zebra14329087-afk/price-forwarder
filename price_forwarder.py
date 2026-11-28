@@ -15,27 +15,38 @@
   🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
                           «📦 Переслать свежие» отправит всё сегодняшнее
   🚫 Исключения        – каналы, которые НЕ пересылаются вообще
-  📣 Рассылка          – отправить ваш текст во все группы отдельной папки
-                          (с паузой ~3 сек между чатами)
+  📣 Рассылка          – отправить ваш текст или фото с подписью во все группы
+                          отдельной папки (с паузой ~3 сек между чатами);
+                          группы можно временно исключить из рассылки
                           После рассылки все личные сообщения вам (в течение
                           RESPONSE_DM_MINUTES минут) пересылаются в бота-пульта
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
   ℹ️ Статус             – текущие настройки и последний запуск
+  🔄 Обновить бота      – скачать новую версию с GitHub и перезапуститься
+
+Бот сам сообщает о сбоях: о перезапуске программы и о том, что вход в
+аккаунт слетел (тогда нужно войти заново — бот пришлёт инструкцию).
 
 Запуск:
   python price_forwarder.py --login   # первый вход в аккаунт (телефон + код)
   python price_forwarder.py           # обычная работа
+  python price_forwarder.py --selftest  # проверка, что файл запускается (для обновления)
 """
 
 import asyncio
-import html
+import hashlib
+import io
 import json
 import logging
 import os
 import random
+import shutil
+import subprocess
 import sys
+import tempfile
+import urllib.request
 from datetime import datetime, time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -78,6 +89,10 @@ BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "3"))
 BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "50"))
 # Личные сообщения считаются ответом на рассылку, если пришли в течение N минут после неё
 RESPONSE_DM_MINUTES = float(os.environ.get("RESPONSE_DM_MINUTES", "3"))
+# Откуда брать обновления (кнопка «🔄 Обновить бота»)
+UPDATE_REPO = os.environ.get("UPDATE_REPO", "zebra14329087-afk/price-forwarder")
+UPDATE_URL = f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/price_forwarder.py"
+SERVER_HINT = os.environ.get("SERVER_HINT", "root@IP_СЕРВЕРА")
 
 SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, последний запуск
 STATE_FILE = BASE_DIR / "sent_today.json"      # что уже переслано сегодня
@@ -90,7 +105,20 @@ log = logging.getLogger("prices")
 user = TelegramClient(str(BASE_DIR / "user"), API_ID, API_HASH)     # ваш аккаунт
 bot = TelegramClient(str(BASE_DIR / "bot"), API_ID, API_HASH)       # бот-пульт
 run_lock = asyncio.Lock()
-OWNER_ID = None  # id вашего аккаунта; бот отвечает только вам
+OWNER_ID = None      # id вашего аккаунта; бот отвечает только вам
+ACCOUNT_OK = True    # False — вход в аккаунт слетел, нужна повторная авторизация
+VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:7]
+
+RELOGIN_TEXT = (
+    "⛔ Вход в ваш аккаунт Telegram слетел (сессию завершили в «Устройствах» "
+    "или Telegram её сбросил). Пересылка и рассылка не работают.\n\n"
+    "Как войти заново:\n"
+    f"1. Подключитесь к серверу: ssh {SERVER_HINT}\n"
+    "2. Выполните по очереди:\n"
+    "rm /opt/price_forwarder/user.session\n"
+    f"curl -fsSL https://raw.githubusercontent.com/{UPDATE_REPO}/main/install.sh | bash\n"
+    "3. Введите телефон и код из Telegram."
+)
 
 
 def load_json(path: Path, default):
@@ -209,7 +237,7 @@ async def run(mode: str, progress=None) -> str:
     excluded = set(settings().get("excluded", []))
     target = await user.get_input_entity(PARSER_BOT)
 
-    total, lines, restricted = 0, [], []
+    total, lines, restricted, stale = 0, [], [], []
     for i, peer in enumerate(peers, 1):
         try:
             entity = await user.get_entity(peer)
@@ -228,6 +256,8 @@ async def run(mode: str, progress=None) -> str:
             msgs = await all_messages(entity)   # особый канал: всё целиком, каждый раз
         else:
             msgs = await fresh_messages(entity, day_start_utc)
+            if not msgs:
+                stale.append(title)  # сегодня поставщик ничего не выкладывал и не менял
             msgs = [m for m in msgs if msg_key(chat_id, m) not in sent]
         if not msgs:
             continue
@@ -252,6 +282,8 @@ async def run(mode: str, progress=None) -> str:
     else:
         text += ("\n\nСвежих прайсов нет. (Уже отправленные сегодня не повторяются — "
                  "чтобы отправить их снова, нажмите «🧹 Сбросить память».)")
+    if stale:
+        text += f"\n\n💤 Сегодня без обновлений ({len(stale)}): " + ", ".join(stale)
     if special:
         text += "\n\n⭐ — особый канал, пересылается вся история целиком"
     if excluded:
@@ -273,6 +305,7 @@ BTN_SPECIAL = "⭐ Особые каналы"
 BTN_RESET = "🧹 Сбросить память"
 BTN_EXCLUDE = "🚫 Исключения"
 BTN_BROADCAST = "📣 Рассылка"
+BTN_UPDATE = "🔄 Обновить бота"
 
 KEYBOARD = [
     [Button.text(BTN_FRESH, resize=True)],
@@ -280,16 +313,27 @@ KEYBOARD = [
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
     [Button.text(BTN_EXCLUDE), Button.text(BTN_STATUS)],
     [Button.text(BTN_BROADCAST)],
+    [Button.text(BTN_UPDATE)],
 ]
 ALL_BUTTONS = {BTN_FRESH, BTN_CHECK, BTN_FOLDER, BTN_STATUS, BTN_SPECIAL,
-               BTN_RESET, BTN_EXCLUDE, BTN_BROADCAST}
+               BTN_RESET, BTN_EXCLUDE, BTN_BROADCAST, BTN_UPDATE}
 
 
 def owner_only(handler):
     async def wrapper(event):
-        if event.sender_id != OWNER_ID:
+        if OWNER_ID is None or event.sender_id != OWNER_ID:
             return  # чужим не отвечаем
-        await handler(event)
+        if not ACCOUNT_OK:
+            await event.respond(RELOGIN_TEXT)
+            return
+        try:
+            await handler(event)
+        except Exception as e:
+            log.exception("Ошибка обработчика")
+            try:
+                await event.respond(f"❌ Ошибка: {e}", buttons=KEYBOARD)
+            except Exception:
+                pass
     return wrapper
 
 
@@ -307,7 +351,8 @@ async def on_start(event):
         f"{BTN_STATUS} — текущие настройки\n\n"
         f"{BTN_BROADCAST} — разослать ваш текст (например, запрос товара) "
         "во все группы отдельной папки. После рассылки личные сообщения "
-        f"вам в течение {RESPONSE_DM_MINUTES:g} мин я буду пересылать сюда",
+        f"вам в течение {RESPONSE_DM_MINUTES:g} мин я буду пересылать сюда\n\n"
+        f"{BTN_UPDATE} — установить новую версию бота с GitHub",
         buttons=KEYBOARD,
     )
     if "folder_id" not in settings():
@@ -331,17 +376,20 @@ LISTS = {
                 "пересылается ВСЯ история целиком."),
     "excluded": ("🚫", "Исключения",
                  "Каналы с 🚫 не пересылаются вообще, даже если там есть свежие сообщения."),
+    "bcex": ("🚫", "Исключения рассылки",
+             "В группы с 🚫 рассылка не отправляется. Сама папка в Telegram не меняется."),
 }
-OTHER = {"special": "excluded", "excluded": "special"}
+OTHER = {"special": "excluded", "excluded": "special"}  # взаимоисключающие списки
 
 
 async def channel_menu(kind: str):
     """Текст и кнопки со всеми чатами папки; отмеченные — со значком списка."""
     icon, name, about = LISTS[kind]
-    _, peers = await current_folder()
+    _, peers = await (bc_folder() if kind == "bcex" else current_folder())
     s = settings()
-    marked, other = set(s.get(kind, [])), set(s.get(OTHER[kind], []))
-    other_icon = LISTS[OTHER[kind]][0]
+    marked = set(s.get(kind, []))
+    other = set(s.get(OTHER[kind], [])) if kind in OTHER else set()
+    other_icon = LISTS[OTHER[kind]][0] if kind in OTHER else ""
     rows = []
     for peer in peers:
         try:
@@ -357,7 +405,7 @@ async def channel_menu(kind: str):
     return text, rows
 
 
-@bot.on(events.CallbackQuery(pattern=rb"^ch:(special|excluded):(-?\d+|done)$"))
+@bot.on(events.CallbackQuery(pattern=rb"^ch:(special|excluded|bcex):(-?\d+|done)$"))
 @owner_only
 async def on_channel_toggle(event):
     kind = event.pattern_match.group(1).decode()
@@ -368,14 +416,18 @@ async def on_channel_toggle(event):
         await event.edit(f"{icon} {name}: {len(s.get(kind, []))}")
         return
     cid = int(arg)
-    marked, other = s.get(kind, []), s.get(OTHER[kind], [])
+    marked = s.get(kind, [])
+    other = s.get(OTHER[kind], []) if kind in OTHER else []
     if cid in marked:
         marked.remove(cid)
     else:
         marked.append(cid)
         if cid in other:
             other.remove(cid)  # канал не может быть одновременно особым и исключённым
-    update_settings(**{kind: marked, OTHER[kind]: other})
+    changes = {kind: marked}
+    if kind in OTHER:
+        changes[OTHER[kind]] = other
+    update_settings(**changes)
     text, rows = await channel_menu(kind)
     await event.edit(text, buttons=rows)
 
@@ -416,13 +468,16 @@ async def on_button(event):
     if event.message.fwd_from:
         return  # пересланные сюда личные сообщения — не команды и не текст рассылки
     text = (event.raw_text or "").strip()
-    if bc["awaiting"] and text and text not in ALL_BUTTONS and not text.startswith("/"):
+    is_command = text in ALL_BUTTONS or text.startswith("/")
+    if bc["awaiting"] and not is_command and (text or event.message.media):
         await bc_got_text(event)
         return
     if text in ALL_BUTTONS:
         bc["awaiting"] = False  # нажали другую кнопку — ввод текста рассылки отменён
     if text == BTN_BROADCAST:
         await bc_start(event)
+    elif text == BTN_UPDATE:
+        await update_check(event)
     elif text == BTN_FOLDER:
         await send_folder_choice(event)
     elif text == BTN_RESET:
@@ -450,7 +505,8 @@ async def on_button(event):
             f"📣 Папка рассылки: {s.get('bc_folder_title', 'не выбрана')}, "
             f"рассылок сегодня: {bc_today_count()} из {BC_DAILY_LIMIT}\n"
             f"🕒 Последний запуск: {s.get('last_run', 'ещё не было')}\n"
-            f"Часовой пояс: {TZ.key}",
+            f"Часовой пояс: {TZ.key}\n"
+            f"Версия бота: {VERSION}",
             buttons=KEYBOARD,
         )
     elif text in (BTN_FRESH, BTN_CHECK):
@@ -483,7 +539,8 @@ async def on_button(event):
 #  • лимит рассылок в день (BC_DAILY_LIMIT);
 #  • если Telegram сообщает о спам-ограничении (PeerFlood) — рассылка сразу
 #    останавливается.
-bc = {"awaiting": False, "text": None, "entities": None, "task": None, "stop": False}
+bc = {"awaiting": False, "text": None, "entities": None, "media": None, "media_name": None,
+      "task": None, "stop": False}
 
 
 def bc_today_count() -> int:
@@ -495,16 +552,21 @@ def bc_inc_today() -> None:
     save_json(BC_STATE_FILE, {"date": datetime.now(TZ).date().isoformat(), "count": bc_today_count() + 1})
 
 
-async def bc_targets():
-    """(название папки, [(entity, title)], [пропущенные])."""
+async def bc_folder():
+    """(название, peers) папки рассылки."""
     fid = settings().get("bc_folder_id")
     if fid is None:
         raise RuntimeError("Папка для рассылки не выбрана.")
     for f_id, title, peers in await list_folders():
         if f_id == fid:
-            break
-    else:
-        raise RuntimeError("Папка для рассылки больше не существует. Выберите заново.")
+            return title, peers
+    raise RuntimeError("Папка для рассылки больше не существует. Выберите заново.")
+
+
+async def bc_targets():
+    """(название папки, [(entity, title)], [пропущенные])."""
+    title, peers = await bc_folder()
+    excluded = set(settings().get("bcex", []))
     targets, skipped = [], []
     for peer in peers:
         try:
@@ -512,7 +574,9 @@ async def bc_targets():
         except Exception:
             continue
         name = utils.get_display_name(entity) or str(entity.id)
-        if isinstance(entity, types.User):
+        if utils.get_peer_id(entity) in excluded:
+            skipped.append(f"{name} (🚫 исключена)")
+        elif isinstance(entity, types.User):
             skipped.append(f"{name} (личный чат/бот)")
         elif isinstance(entity, types.Channel) and entity.broadcast and not (entity.creator or entity.admin_rights):
             skipped.append(f"{name} (канал, писать нельзя)")
@@ -549,16 +613,27 @@ async def bc_ask_text(reply):
     await reply(
         f"📣 Рассылка в папку «{title}» — групп: {len(targets)}.\n"
         f"Сегодня рассылок: {bc_today_count()} из {BC_DAILY_LIMIT}.\n\n"
-        "✍️ Пришлите текст запроса одним сообщением.",
-        buttons=[[Button.inline("📁 Сменить папку", data=b"bc:folder"),
+        "✍️ Пришлите текст запроса одним сообщением — или фото с подписью.",
+        buttons=[[Button.inline("🚫 Исключить группы", data=b"bc:exclude")],
+                 [Button.inline("📁 Сменить папку", data=b"bc:folder"),
                   Button.inline("❌ Отмена", data=b"bc:cancel")]],
     )
 
 
 async def bc_got_text(event):
+    m = event.message
+    if m.media and not (m.photo or m.document):
+        await event.respond("Можно прислать только текст или фото/файл с подписью.")
+        return
+    if m.media and len(m.message or "") > 1024:
+        await event.respond(f"Подпись к фото слишком длинная: {len(m.message)} символов, "
+                            "Telegram разрешает до 1024. Сократите и пришлите ещё раз.")
+        return
     bc["awaiting"] = False
-    bc["text"] = event.message.message
-    bc["entities"] = event.message.entities
+    bc["text"] = m.message or ""
+    bc["entities"] = m.entities
+    bc["media"] = await m.download_media(file=bytes) if m.media else None
+    bc["media_name"] = (m.file.name or ("photo.jpg" if m.photo else "file")) if m.media else None
     try:
         title, targets, skipped = await bc_targets()
     except RuntimeError as e:
@@ -572,9 +647,9 @@ async def bc_got_text(event):
             f"Сегодня рассылок: {bc_today_count()} из {BC_DAILY_LIMIT}")
     if skipped:
         text += "\n\nБудут пропущены: " + ", ".join(skipped)
-    text += "\n\nТекст — в сообщении ниже 👇"
+    text += "\n\nТак будет выглядеть сообщение 👇"
     await event.respond(text)
-    await event.respond(bc["text"], formatting_entities=bc["entities"],
+    await event.respond(bc["text"], formatting_entities=bc["entities"], file=m.media,
                         buttons=[[Button.inline("✅ Отправить", data=b"bc:send"),
                                   Button.inline("❌ Отмена", data=b"bc:cancel")]])
 
@@ -589,8 +664,9 @@ async def bc_run(status):
 
 async def _bc_run(status):
     title, targets, skipped = await bc_targets()
-    record = bc_log_new(bc["text"])
+    record = bc_log_new(bc["text"] or "(фото без подписи)")
     ok, failed, aborted = 0, [], None
+    uploaded = None  # после первой отправки фото не загружаем заново
     total = len(targets)
     for i, (entity, name) in enumerate(targets, 1):
         if bc["stop"]:
@@ -604,11 +680,24 @@ async def _bc_run(status):
         try:
             async with user.action(entity, "typing"):
                 await asyncio.sleep(random.uniform(0.8, 1.5))
-            sent_msg = await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
+            if bc["media"]:
+                if uploaded is None:
+                    file = io.BytesIO(bc["media"])
+                    file.name = bc["media_name"]
+                else:
+                    file = uploaded
+                sent_msg = await user.send_file(entity, file, caption=bc["text"],
+                                                formatting_entities=bc["entities"])
+                uploaded = uploaded or sent_msg.media
+            else:
+                sent_msg = await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
             ok += 1
-            record["sent"][str(utils.get_peer_id(entity))] = sent_msg.id
-            record["last_ts"] = datetime.now(timezone.utc).timestamp()  # отсчёт окна откликов
-            bc_log_save(record)
+            try:  # запоминаем, куда ушло — для поиска откликов в личке
+                record["sent"][str(utils.get_peer_id(entity))] = sent_msg.id
+                record["last_ts"] = datetime.now(timezone.utc).timestamp()  # отсчёт окна откликов
+                bc_log_save(record)
+            except Exception:
+                log.exception("Не удалось записать рассылку в журнал")
         except PeerFloodError:
             aborted = ("Telegram временно ограничил отправку сообщений с вашего аккаунта "
                        "(спам-фильтр). Рассылка остановлена — не повторяйте её сегодня.")
@@ -661,21 +750,24 @@ async def on_bc_folder(event):
     await event.answer("Папка не найдена", alert=True)
 
 
-@bot.on(events.CallbackQuery(pattern=rb"^bc:(send|cancel|stop|folder)$"))
+@bot.on(events.CallbackQuery(pattern=rb"^bc:(send|cancel|stop|folder|exclude)$"))
 @owner_only
 async def on_bc_action(event):
     action = event.pattern_match.group(1).decode()
     if action == "folder":
         bc["awaiting"] = False
         await bc_choose_folder(event)
+    elif action == "exclude":
+        menu_text, rows = await channel_menu("bcex")
+        await event.respond(menu_text + "\n\nПосле «✅ Готово» пришлите текст рассылки.", buttons=rows)
     elif action == "cancel":
-        bc.update(awaiting=False, text=None, entities=None)
+        bc.update(awaiting=False, text=None, entities=None, media=None, media_name=None)
         await event.edit("❌ Рассылка отменена.")
     elif action == "stop":
         bc["stop"] = True
         await event.answer("Останавливаю после текущего чата…")
     elif action == "send":
-        if not bc["text"]:
+        if not (bc["text"] or bc["media"]):
             await event.answer("Текст не найден, начните заново: 📣 Рассылка", alert=True)
             return
         if bc["task"] and not bc["task"].done():
@@ -794,24 +886,159 @@ async def on_private_message(event):
         log.exception("Пересылка личного сообщения")
 
 
+# ======================= обновление бота =======================
+# Кнопка «🔄 Обновить бота»: скачиваем новую версию с GitHub, проверяем, что она
+# запускается (--selftest в отдельной папке), сохраняем старую как .bak, заменяем
+# файл и завершаемся — systemd сам запускает программу заново через ~10 сек.
+upd = {"code": None}
+
+
+def http_get(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "price-forwarder", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def latest_change_note() -> str:
+    try:
+        data = json.loads(http_get(f"https://api.github.com/repos/{UPDATE_REPO}/commits/main"))
+        return data["commit"]["message"].splitlines()[0]
+    except Exception:
+        return ""
+
+
+def selftest(code: bytes) -> str:
+    """Пусто — новая версия запускается; иначе текст ошибки."""
+    with tempfile.TemporaryDirectory() as tmp:
+        Path(tmp, "price_forwarder.py").write_bytes(code)
+        if (BASE_DIR / ".env").exists():
+            shutil.copy(BASE_DIR / ".env", Path(tmp, ".env"))
+        try:
+            r = subprocess.run([sys.executable, "price_forwarder.py", "--selftest"], cwd=tmp,
+                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return "проверка не завершилась за 2 минуты"
+        if r.returncode != 0 or "SELFTEST OK" not in r.stdout:
+            return (r.stderr or r.stdout).strip()[-500:] or f"код выхода {r.returncode}"
+    return ""
+
+
+async def update_check(event):
+    status = await event.respond("🔄 Проверяю обновления…")
+    try:
+        code = await asyncio.to_thread(http_get, UPDATE_URL)
+    except Exception as e:
+        await status.edit(f"❌ Не удалось скачать обновление: {e}")
+        return
+    if code == Path(__file__).read_bytes():
+        await status.edit(f"✅ У вас последняя версия ({VERSION}).")
+        return
+    upd["code"] = code
+    note = await asyncio.to_thread(latest_change_note)
+    new_ver = hashlib.sha256(code).hexdigest()[:7]
+    await status.edit(
+        f"🆕 Есть новая версия: {VERSION} → {new_ver}"
+        + (f"\nПоследнее изменение: {note}" if note else "")
+        + "\n\nОбновить? Бот перезапустится примерно на 15 секунд.",
+        buttons=[[Button.inline("✅ Обновить", data=b"upd:yes"),
+                  Button.inline("❌ Отмена", data=b"upd:no")]],
+    )
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^upd:(yes|no)$"))
+@owner_only
+async def on_update(event):
+    if event.pattern_match.group(1) == b"no" or not upd["code"]:
+        await event.edit("Обновление отменено.")
+        return
+    if run_lock.locked() or (bc["task"] and not bc["task"].done()):
+        await event.answer("Сейчас идёт пересылка или рассылка — дождитесь окончания.", alert=True)
+        return
+    await event.edit("🔍 Проверяю, что новая версия запускается…")
+    error = await asyncio.to_thread(selftest, upd["code"])
+    if error:
+        await event.edit(f"❌ Новая версия не прошла проверку, оставляю текущую.\n\n{error}")
+        return
+    me = Path(__file__)
+    shutil.copy(me, me.with_suffix(".py.bak"))
+    me.write_bytes(upd["code"])
+    update_settings(updated_from=VERSION)
+    await event.edit("✅ Новая версия установлена. Перезапускаюсь — через ~15 сек бот напишет, что готов.")
+    await asyncio.sleep(1)
+    await user.disconnect()
+    await bot.disconnect()
+
+
 # ======================= запуск =======================
+async def notify_owner(text: str) -> None:
+    if OWNER_ID is None:
+        return
+    try:
+        await bot.send_message(OWNER_ID, text, buttons=KEYBOARD)
+    except Exception:
+        log.exception("Не удалось написать владельцу")
+
+
+async def startup_notice() -> None:
+    """Сообщить о запуске: после обновления — всегда, иначе не чаще раза в 10 минут
+    (чтобы при циклических перезапусках не сыпались сообщения)."""
+    s = settings()
+    if s.get("updated_from"):
+        old = s["updated_from"]
+        update_settings(updated_from=None)
+        await notify_owner(f"✅ Бот обновлён: {old} → {VERSION}. Нажмите /start, чтобы обновились кнопки.")
+        return
+    now = datetime.now(timezone.utc).timestamp()
+    if now - s.get("last_start_notice", 0) > 600:
+        update_settings(last_start_notice=now)
+        await notify_owner("🔄 Бот перезапустился (перезагрузка сервера или сбой) и снова работает.")
+
+
 async def main():
-    global OWNER_ID
-    await user.start()  # при первом запуске спросит телефон и код
-    me = await user.get_me()
-    OWNER_ID = me.id
+    global OWNER_ID, ACCOUNT_OK, BOT_USERNAME
     if "--login" in sys.argv:
+        await user.start()  # спросит телефон и код
+        me = await user.get_me()
+        update_settings(owner_id=me.id)
         print(f"Вход выполнен: {utils.get_display_name(me)}")
         return
     if not BOT_TOKEN:
         sys.exit("В .env не указан BOT_TOKEN (токен бота-пульта из @BotFather)")
+
+    await user.connect()
     await bot.start(bot_token=BOT_TOKEN)
-    global BOT_USERNAME
-    b = await bot.get_me()
-    BOT_USERNAME = b.username
-    log.info("Готово. Откройте @%s и нажмите /start", b.username)
-    await asyncio.gather(user.run_until_disconnected(), bot.run_until_disconnected())
+    BOT_USERNAME = (await bot.get_me()).username
+
+    if not await user.is_user_authorized():
+        # Вход слетел: не падаем (иначе systemd будет перезапускать по кругу),
+        # а сообщаем владельцу и на любые нажатия отвечаем инструкцией.
+        ACCOUNT_OK = False
+        OWNER_ID = settings().get("owner_id")
+        log.error("Аккаунт не авторизован — нужен повторный вход")
+        await notify_owner(RELOGIN_TEXT)
+        await bot.run_until_disconnected()
+        return
+
+    me = await user.get_me()
+    OWNER_ID = me.id
+    update_settings(owner_id=me.id)
+    log.info("Готово. Откройте @%s и нажмите /start", BOT_USERNAME)
+    await startup_notice()
+
+    user_task = asyncio.create_task(user.run_until_disconnected())
+    bot_task = asyncio.create_task(bot.run_until_disconnected())
+    done, _ = await asyncio.wait({user_task, bot_task}, return_when=asyncio.FIRST_COMPLETED)
+    if user.is_connected() or bot.is_connected():
+        # Одна из частей отвалилась сама — сообщаем и перезапускаемся через systemd.
+        failed = "аккаунт" if user_task in done else "бот-пульт"
+        err = next(iter(done)).exception()
+        log.error("Отключился %s: %s", failed, err)
+        await notify_owner(f"⚠️ Отключился {failed}: {err or 'связь потеряна'}. Перезапускаюсь…")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        print("SELFTEST OK")  # файл импортировался, настройки прочитаны
+        sys.exit(0)
     asyncio.run(main())
