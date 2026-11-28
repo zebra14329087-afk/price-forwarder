@@ -7,7 +7,12 @@
     сообщения боту-парсеру. Пересылка идёт от вашего имени, поэтому у
     парсера сохраняется пометка «Переслано от <поставщик>».
 
-Кнопки бота-пульта:
+Главное меню — два режима (в каждом только свои кнопки):
+  📦 Пересылка прайсов  – пересылка свежих прайсов боту-парсеру
+  📣 Рассылка           – рассылка вашего запроса по группам
+  ℹ️ Статус, 🔄 Обновить бота
+
+Кнопки режимов:
   📦 Переслать свежие   – сообщения, отправленные или изменённые сегодня
                           (повторно за день не шлёт, но если прайс снова
                           изменили — перешлёт новую версию)
@@ -304,19 +309,43 @@ BTN_STATUS = "ℹ️ Статус"
 BTN_SPECIAL = "⭐ Особые каналы"
 BTN_RESET = "🧹 Сбросить память"
 BTN_EXCLUDE = "🚫 Исключения"
-BTN_BROADCAST = "📣 Рассылка"
 BTN_UPDATE = "🔄 Обновить бота"
+# режимы
+BTN_MODE_FWD = "📦 Пересылка прайсов"
+BTN_MODE_BC = "📣 Рассылка"
+BTN_BACK = "⬅️ Главное меню"
+# кнопки режима рассылки
+BTN_BC_NEW = "✍️ Новая рассылка"
+BTN_BC_EXCLUDE = "🚫 Исключить группы"
+BTN_BC_FOLDER = "📁 Папка рассылки"
 
-KEYBOARD = [
+MAIN_KB = [
+    [Button.text(BTN_MODE_FWD, resize=True), Button.text(BTN_MODE_BC)],
+    [Button.text(BTN_STATUS), Button.text(BTN_UPDATE)],
+]
+FWD_KB = [
     [Button.text(BTN_FRESH, resize=True)],
     [Button.text(BTN_CHECK), Button.text(BTN_RESET)],
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
-    [Button.text(BTN_EXCLUDE), Button.text(BTN_STATUS)],
-    [Button.text(BTN_BROADCAST)],
-    [Button.text(BTN_UPDATE)],
+    [Button.text(BTN_EXCLUDE)],
+    [Button.text(BTN_BACK)],
 ]
-ALL_BUTTONS = {BTN_FRESH, BTN_CHECK, BTN_FOLDER, BTN_STATUS, BTN_SPECIAL,
-               BTN_RESET, BTN_EXCLUDE, BTN_BROADCAST, BTN_UPDATE}
+BC_KB = [
+    [Button.text(BTN_BC_NEW, resize=True)],
+    [Button.text(BTN_BC_EXCLUDE), Button.text(BTN_BC_FOLDER)],
+    [Button.text(BTN_BACK)],
+]
+ui = {"mode": "main"}  # текущий режим: main / fwd / bc
+
+
+def kb():
+    """Клавиатура текущего режима."""
+    return {"fwd": FWD_KB, "bc": BC_KB}.get(ui["mode"], MAIN_KB)
+
+
+ALL_BUTTONS = {BTN_FRESH, BTN_CHECK, BTN_FOLDER, BTN_STATUS, BTN_SPECIAL, BTN_RESET,
+               BTN_EXCLUDE, BTN_UPDATE, BTN_MODE_FWD, BTN_MODE_BC, BTN_BACK,
+               BTN_BC_NEW, BTN_BC_EXCLUDE, BTN_BC_FOLDER}
 
 
 def owner_only(handler):
@@ -331,7 +360,7 @@ def owner_only(handler):
         except Exception as e:
             log.exception("Ошибка обработчика")
             try:
-                await event.respond(f"❌ Ошибка: {e}", buttons=KEYBOARD)
+                await event.respond(f"❌ Ошибка: {e}", buttons=kb())
             except Exception:
                 pass
     return wrapper
@@ -340,23 +369,52 @@ def owner_only(handler):
 @bot.on(events.NewMessage(pattern=r"^/start"))
 @owner_only
 async def on_start(event):
+    await show_main(event)
+
+
+async def show_main(event):
+    ui["mode"] = "main"
+    bc["awaiting"] = False
     await event.respond(
-        "Привет! Я пересылаю свежие прайсы поставщиков боту-парсеру.\n\n"
-        f"{BTN_FRESH} — отправить то, что поставщики выложили или изменили сегодня\n"
-        f"{BTN_CHECK} — показать, что будет отправлено, ничего не отправляя\n"
-        f"{BTN_FOLDER} — выбрать папку с чатами поставщиков\n"
-        f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
-        f"{BTN_EXCLUDE} — каналы, которые не пересылаются вообще\n"
-        f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
-        f"{BTN_STATUS} — текущие настройки\n\n"
-        f"{BTN_BROADCAST} — разослать ваш текст (например, запрос товара) "
-        "во все группы отдельной папки. После рассылки личные сообщения "
-        f"вам в течение {RESPONSE_DM_MINUTES:g} мин я буду пересылать сюда\n\n"
+        "🏠 Главное меню — выберите режим:\n\n"
+        f"{BTN_MODE_FWD} — пересылка свежих прайсов поставщиков боту-парсеру\n"
+        f"{BTN_MODE_BC} — рассылка вашего запроса по группам и сбор откликов из лички\n\n"
+        f"{BTN_STATUS} — текущие настройки\n"
         f"{BTN_UPDATE} — установить новую версию бота с GitHub",
-        buttons=KEYBOARD,
+        buttons=kb(),
+    )
+
+
+async def show_fwd(event):
+    ui["mode"] = "fwd"
+    bc["awaiting"] = False
+    await event.respond(
+        f"📦 РЕЖИМ: ПЕРЕСЫЛКА ПРАЙСОВ\nПапка: {settings().get('folder_title', 'не выбрана')}\n\n"
+        f"{BTN_FRESH} — отправить парсеру то, что поставщики выложили или изменили сегодня\n"
+        f"{BTN_CHECK} — показать, что будет отправлено, ничего не отправляя\n"
+        f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
+        f"{BTN_FOLDER} — папка с чатами поставщиков\n"
+        f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
+        f"{BTN_EXCLUDE} — каналы, которые не пересылаются вообще",
+        buttons=kb(),
     )
     if "folder_id" not in settings():
         await send_folder_choice(event)
+
+
+async def show_bc(event):
+    ui["mode"] = "bc"
+    await event.respond(
+        f"📣 РЕЖИМ: РАССЫЛКА\nПапка: {settings().get('bc_folder_title', 'не выбрана')} · "
+        f"рассылок сегодня: {bc_today_count()} из {BC_DAILY_LIMIT}\n\n"
+        f"{BTN_BC_NEW} — разослать запрос (текст или фото с подписью) по группам папки\n"
+        f"{BTN_BC_EXCLUDE} — группы, куда сейчас не отправлять\n"
+        f"{BTN_BC_FOLDER} — выбрать папку с группами\n\n"
+        f"После рассылки личные сообщения-отклики (первые {RESPONSE_DM_MINUTES:g} мин) "
+        "я пересылаю сюда.",
+        buttons=kb(),
+    )
+    await bc_start(event)  # сразу предлагаем прислать текст
 
 
 async def send_folder_choice(event):
@@ -474,13 +532,29 @@ async def on_button(event):
         return
     if text in ALL_BUTTONS:
         bc["awaiting"] = False  # нажали другую кнопку — ввод текста рассылки отменён
-    if text == BTN_BROADCAST:
+    if text == BTN_MODE_FWD:
+        await show_fwd(event)
+    elif text == BTN_MODE_BC:
+        await show_bc(event)
+    elif text == BTN_BACK:
+        await show_main(event)
+    elif text == BTN_BC_NEW:
+        ui["mode"] = "bc"
         await bc_start(event)
+    elif text == BTN_BC_EXCLUDE:
+        ui["mode"] = "bc"
+        menu_text, rows = await channel_menu("bcex")
+        await event.respond(menu_text, buttons=rows)
+    elif text == BTN_BC_FOLDER:
+        ui["mode"] = "bc"
+        await bc_choose_folder(event)
     elif text == BTN_UPDATE:
         await update_check(event)
     elif text == BTN_FOLDER:
+        ui["mode"] = "fwd"
         await send_folder_choice(event)
     elif text == BTN_RESET:
+        ui["mode"] = "fwd"
         await event.respond(
             f"Сегодня уже переслано сообщений: {sent_today_count()}.\n"
             "Сбросить память? Тогда при следующем «📦 Переслать свежие» "
@@ -489,6 +563,7 @@ async def on_button(event):
                       Button.inline("❌ Отмена", data=b"reset:no")]],
         )
     elif text in (BTN_SPECIAL, BTN_EXCLUDE):
+        ui["mode"] = "fwd"
         try:
             menu_text, rows = await channel_menu("special" if text == BTN_SPECIAL else "excluded")
         except RuntimeError as e:
@@ -507,9 +582,10 @@ async def on_button(event):
             f"🕒 Последний запуск: {s.get('last_run', 'ещё не было')}\n"
             f"Часовой пояс: {TZ.key}\n"
             f"Версия бота: {VERSION}",
-            buttons=KEYBOARD,
+            buttons=kb(),
         )
     elif text in (BTN_FRESH, BTN_CHECK):
+        ui["mode"] = "fwd"
         mode = "fresh" if text == BTN_FRESH else "check"
         if run_lock.locked():
             await event.respond("⏳ Уже выполняется, подождите…")
@@ -529,7 +605,9 @@ async def on_button(event):
                 log.exception("Ошибка")
                 result = f"❌ {e}"
             await status.delete()
-            await event.respond(result, buttons=KEYBOARD)
+            await event.respond(result, buttons=kb())
+    elif not text.startswith("/"):
+        await event.respond("Не понял. Выберите действие кнопками внизу 👇", buttons=kb())
 
 
 # ======================= рассылка =======================
@@ -614,9 +692,7 @@ async def bc_ask_text(reply):
         f"📣 Рассылка в папку «{title}» — групп: {len(targets)}.\n"
         f"Сегодня рассылок: {bc_today_count()} из {BC_DAILY_LIMIT}.\n\n"
         "✍️ Пришлите текст запроса одним сообщением — или фото с подписью.",
-        buttons=[[Button.inline("🚫 Исключить группы", data=b"bc:exclude")],
-                 [Button.inline("📁 Сменить папку", data=b"bc:folder"),
-                  Button.inline("❌ Отмена", data=b"bc:cancel")]],
+        buttons=[[Button.inline("❌ Отмена", data=b"bc:cancel")]],
     )
 
 
@@ -659,7 +735,7 @@ async def bc_run(status):
         await _bc_run(status)
     except Exception as e:
         log.exception("Рассылка")
-        await bot.send_message(OWNER_ID, f"❌ Ошибка рассылки: {e}", buttons=KEYBOARD)
+        await bot.send_message(OWNER_ID, f"❌ Ошибка рассылки: {e}", buttons=kb())
 
 
 async def _bc_run(status):
@@ -734,7 +810,7 @@ async def _bc_run(status):
         await status.delete()
     except Exception:
         pass
-    await bot.send_message(OWNER_ID, report, buttons=KEYBOARD)
+    await bot.send_message(OWNER_ID, report, buttons=kb())
 
 
 @bot.on(events.CallbackQuery(pattern=rb"^bcfolder:(\d+)$"))
@@ -759,7 +835,7 @@ async def on_bc_action(event):
         await bc_choose_folder(event)
     elif action == "exclude":
         menu_text, rows = await channel_menu("bcex")
-        await event.respond(menu_text + "\n\nПосле «✅ Готово» пришлите текст рассылки.", buttons=rows)
+        await event.respond(menu_text, buttons=rows)
     elif action == "cancel":
         bc.update(awaiting=False, text=None, entities=None, media=None, media_name=None)
         await event.edit("❌ Рассылка отменена.")
@@ -974,7 +1050,7 @@ async def notify_owner(text: str) -> None:
     if OWNER_ID is None:
         return
     try:
-        await bot.send_message(OWNER_ID, text, buttons=KEYBOARD)
+        await bot.send_message(OWNER_ID, text, buttons=kb())
     except Exception:
         log.exception("Не удалось написать владельцу")
 
