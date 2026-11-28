@@ -17,6 +17,8 @@
   🚫 Исключения        – каналы, которые НЕ пересылаются вообще
   📣 Рассылка          – отправить ваш текст во все группы отдельной папки
                           (с паузой ~3 сек между чатами)
+                          После рассылки все личные сообщения вам (в течение
+                          RESPONSE_DM_HOURS часов) пересылаются в бота-пульта
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
@@ -28,6 +30,7 @@
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -73,10 +76,13 @@ FORWARD_DELAY = float(os.environ.get("FORWARD_DELAY", "1.5"))
 BC_DELAY_MIN = float(os.environ.get("BROADCAST_DELAY_MIN", "2"))
 BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "3"))
 BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "50"))
+# Личные сообщения считаются ответом на рассылку, если пришли в течение N часов после неё
+RESPONSE_DM_HOURS = float(os.environ.get("RESPONSE_DM_HOURS", "6"))
 
 SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, последний запуск
 STATE_FILE = BASE_DIR / "sent_today.json"      # что уже переслано сегодня
 BC_STATE_FILE = BASE_DIR / "broadcast_today.json"  # сколько рассылок сделано сегодня
+BC_LOG_FILE = BASE_DIR / "broadcasts.json"         # недавние рассылки (куда и какие сообщения ушли)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("prices")
@@ -300,7 +306,8 @@ async def on_start(event):
         f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
         f"{BTN_STATUS} — текущие настройки\n\n"
         f"{BTN_BROADCAST} — разослать ваш текст (например, запрос товара) "
-        "во все группы отдельной папки",
+        "во все группы отдельной папки. После рассылки личные сообщения "
+        f"вам в течение {RESPONSE_DM_HOURS:g} ч я буду пересылать сюда",
         buttons=KEYBOARD,
     )
     if "folder_id" not in settings():
@@ -406,6 +413,8 @@ async def on_folder_chosen(event):
 @bot.on(events.NewMessage())
 @owner_only
 async def on_button(event):
+    if event.message.fwd_from:
+        return  # пересланные сюда личные сообщения — не команды и не текст рассылки
     text = (event.raw_text or "").strip()
     if bc["awaiting"] and text and text not in ALL_BUTTONS and not text.startswith("/"):
         await bc_got_text(event)
@@ -580,6 +589,7 @@ async def bc_run(status):
 
 async def _bc_run(status):
     title, targets, skipped = await bc_targets()
+    record = bc_log_new(bc["text"])
     ok, failed, aborted = 0, [], None
     total = len(targets)
     for i, (entity, name) in enumerate(targets, 1):
@@ -594,8 +604,10 @@ async def _bc_run(status):
         try:
             async with user.action(entity, "typing"):
                 await asyncio.sleep(random.uniform(0.8, 1.5))
-            await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
+            sent_msg = await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
             ok += 1
+            record["sent"][str(utils.get_peer_id(entity))] = sent_msg.id
+            bc_log_save(record)
         except PeerFloodError:
             aborted = ("Telegram временно ограничил отправку сообщений с вашего аккаунта "
                        "(спам-фильтр). Рассылка остановлена — не повторяйте её сегодня.")
@@ -682,6 +694,101 @@ async def on_bc_action(event):
 
 
 
+# ======================= ответы на рассылку =======================
+# Как бот решает, что личное сообщение — ответ на ваш запрос:
+#   1) с последней рассылки прошло не больше RESPONSE_DM_HOURS часов;
+#   2) пишет человек, а не бот;
+#   3) И выполняется хотя бы одно:
+#      • этот человек состоит хотя бы в одной группе, куда ушла рассылка
+#        (значит, он увидел ваш запрос там), ИЛИ
+#      • раньше вы с ним не переписывались (новый собеседник появился сразу
+#        после рассылки).
+# Друзья и знакомые, которых нет в этих группах и с кем вы уже общались, —
+# не пересылаются.
+# Подходящие сообщения ваш аккаунт пересылает в чат с ботом-пультом (с фото и
+# файлами), а перед первым сообщением от человека бот пишет, кто это и почему.
+
+BOT_USERNAME = None          # username бота-пульта, заполняется при запуске
+dm_verdict = {}              # (id рассылки, id собеседника) -> причина или None
+
+
+def bc_log_load() -> list:
+    """Рассылки за последние 3 дня."""
+    border = datetime.now(timezone.utc).timestamp() - 3 * 86400
+    return [r for r in load_json(BC_LOG_FILE, []) if r.get("ts", 0) >= border]
+
+
+def bc_log_new(text: str) -> dict:
+    record = {"id": int(datetime.now(timezone.utc).timestamp() * 1000),
+              "ts": datetime.now(timezone.utc).timestamp(), "text": text, "sent": {}}
+    bc_log_save(record)
+    return record
+
+
+def bc_log_save(record: dict) -> None:
+    logs = [r for r in bc_log_load() if r["id"] != record["id"]]
+    logs.append(record)
+    save_json(BC_LOG_FILE, logs)
+
+
+def short(text: str, n: int = 60) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+async def why_response(sender, record: dict, current_msg_id: int):
+    """Причина считать собеседника откликнувшимся на запрос, или None."""
+    # 1) состоит в группе, куда ушла рассылка
+    try:
+        res = await user(functions.messages.GetCommonChatsRequest(user_id=sender, max_id=0, limit=100))
+        sent_to = set(record.get("sent", {}))
+        common = [c for c in res.chats if str(utils.get_peer_id(c)) in sent_to]
+        if common:
+            return f"Состоит в группе рассылки: {utils.get_display_name(common[0])}"
+    except Exception as e:
+        log.warning("Общие чаты с %s: %s", sender.id, e)
+    # 2) раньше переписки не было — новый собеседник после рассылки
+    try:
+        border = datetime.fromtimestamp(record["ts"], timezone.utc)
+        older = await user.get_messages(sender, limit=1, offset_date=border)
+        if not older:
+            return "Новый собеседник — раньше вы не переписывались"
+    except Exception as e:
+        log.warning("История с %s: %s", sender.id, e)
+    return None
+
+
+@user.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+async def on_private_message(event):
+    try:
+        logs = bc_log_load()
+        if not logs or not BOT_USERNAME:
+            return
+        last = max(logs, key=lambda r: r["ts"])
+        if datetime.now(timezone.utc).timestamp() - last["ts"] > RESPONSE_DM_HOURS * 3600:
+            return  # после последней рассылки прошло слишком много времени
+        sender = await event.get_sender()
+        if sender is None or getattr(sender, "bot", False) or getattr(sender, "is_self", False):
+            return
+        key = (last["id"], sender.id)
+        first_time = key not in dm_verdict
+        if first_time:
+            dm_verdict[key] = await why_response(sender, last, event.message.id)
+        reason = dm_verdict[key]
+        if reason is None:
+            return  # похоже на обычную переписку, не ответ на запрос
+        if first_time:
+            name = utils.get_display_name(sender) or "Без имени"
+            who = f"{name} (@{sender.username})" if getattr(sender, "username", None) else name
+            await bot.send_message(
+                OWNER_ID,
+                f"✉️ Пишет в личку: {who}\n{reason}\nПосле запроса: «{short(last['text'], 60)}»",
+            )
+        await user.forward_messages(BOT_USERNAME, event.message)
+    except Exception:
+        log.exception("Пересылка личного сообщения")
+
+
 # ======================= запуск =======================
 async def main():
     global OWNER_ID
@@ -694,7 +801,9 @@ async def main():
     if not BOT_TOKEN:
         sys.exit("В .env не указан BOT_TOKEN (токен бота-пульта из @BotFather)")
     await bot.start(bot_token=BOT_TOKEN)
+    global BOT_USERNAME
     b = await bot.get_me()
+    BOT_USERNAME = b.username
     log.info("Готово. Откройте @%s и нажмите /start", b.username)
     await asyncio.gather(user.run_until_disconnected(), bot.run_until_disconnected())
 

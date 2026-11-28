@@ -6,3 +6,5 @@ sent_today.json
 venv/
 __pycache__/
 broadcast_today.json
+broadcasts.json
+responses.json
