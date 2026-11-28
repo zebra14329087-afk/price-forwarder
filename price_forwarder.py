@@ -15,6 +15,8 @@
   🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
                           «📦 Переслать свежие» отправит всё сегодняшнее
   🚫 Исключения        – каналы, которые НЕ пересылаются вообще
+  📣 Рассылка          – отправить ваш текст во все группы отдельной папки
+                          (с паузами 25–60 сек между чатами, чтобы не словить бан)
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
@@ -29,13 +31,18 @@ import asyncio
 import json
 import logging
 import os
+import random
 import sys
 from datetime import datetime, time, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telethon import Button, TelegramClient, events, functions, types, utils
-from telethon.errors import ChatForwardsRestrictedError, FloodWaitError
+from telethon.errors import (
+    ChannelPrivateError, ChatAdminRequiredError, ChatForwardsRestrictedError,
+    ChatRestrictedError, ChatSendPlainForbiddenError, ChatWriteForbiddenError,
+    FloodWaitError, PeerFloodError, SlowModeWaitError, UserBannedInChannelError,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -62,9 +69,14 @@ PARSER_BOT = os.environ["PARSER_BOT"]                # @username бота-пар
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Europe/Moscow"))
 SCAN_LIMIT = int(os.environ.get("SCAN_LIMIT", "300"))
 FORWARD_DELAY = float(os.environ.get("FORWARD_DELAY", "1.5"))
+# Рассылка: случайная пауза между чатами и лимит рассылок в день (защита аккаунта)
+BC_DELAY_MIN = float(os.environ.get("BROADCAST_DELAY_MIN", "25"))
+BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "60"))
+BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "10"))
 
 SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, последний запуск
 STATE_FILE = BASE_DIR / "sent_today.json"      # что уже переслано сегодня
+BC_STATE_FILE = BASE_DIR / "broadcast_today.json"  # сколько рассылок сделано сегодня
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("prices")
@@ -254,13 +266,17 @@ BTN_STATUS = "ℹ️ Статус"
 BTN_SPECIAL = "⭐ Особые каналы"
 BTN_RESET = "🧹 Сбросить память"
 BTN_EXCLUDE = "🚫 Исключения"
+BTN_BROADCAST = "📣 Рассылка"
 
 KEYBOARD = [
     [Button.text(BTN_FRESH, resize=True)],
     [Button.text(BTN_CHECK), Button.text(BTN_RESET)],
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
     [Button.text(BTN_EXCLUDE), Button.text(BTN_STATUS)],
+    [Button.text(BTN_BROADCAST)],
 ]
+ALL_BUTTONS = {BTN_FRESH, BTN_CHECK, BTN_FOLDER, BTN_STATUS, BTN_SPECIAL,
+               BTN_RESET, BTN_EXCLUDE, BTN_BROADCAST}
 
 
 def owner_only(handler):
@@ -282,7 +298,9 @@ async def on_start(event):
         f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
         f"{BTN_EXCLUDE} — каналы, которые не пересылаются вообще\n"
         f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
-        f"{BTN_STATUS} — текущие настройки",
+        f"{BTN_STATUS} — текущие настройки\n\n"
+        f"{BTN_BROADCAST} — разослать ваш текст (например, запрос товара) "
+        "во все группы отдельной папки",
         buttons=KEYBOARD,
     )
     if "folder_id" not in settings():
@@ -389,7 +407,14 @@ async def on_folder_chosen(event):
 @owner_only
 async def on_button(event):
     text = (event.raw_text or "").strip()
-    if text == BTN_FOLDER:
+    if bc["awaiting"] and text and text not in ALL_BUTTONS and not text.startswith("/"):
+        await bc_got_text(event)
+        return
+    if text in ALL_BUTTONS:
+        bc["awaiting"] = False  # нажали другую кнопку — ввод текста рассылки отменён
+    if text == BTN_BROADCAST:
+        await bc_start(event)
+    elif text == BTN_FOLDER:
         await send_folder_choice(event)
     elif text == BTN_RESET:
         await event.respond(
@@ -413,6 +438,8 @@ async def on_button(event):
             f"⭐ Особых каналов: {len(s.get('special', []))}\n"
             f"🚫 Исключено каналов: {len(s.get('excluded', []))}\n"
             f"🤖 Бот-парсер: {PARSER_BOT}\n"
+            f"📣 Папка рассылки: {s.get('bc_folder_title', 'не выбрана')}, "
+            f"рассылок сегодня: {bc_today_count()} из {BC_DAILY_LIMIT}\n"
             f"🕒 Последний запуск: {s.get('last_run', 'ещё не было')}\n"
             f"Часовой пояс: {TZ.key}",
             buttons=KEYBOARD,
@@ -438,6 +465,221 @@ async def on_button(event):
                 result = f"❌ {e}"
             await status.delete()
             await event.respond(result, buttons=KEYBOARD)
+
+
+# ======================= рассылка =======================
+# Защита аккаунта:
+#  • случайная пауза BC_DELAY_MIN–BC_DELAY_MAX сек между чатами + «печатает…»;
+#  • только группы (личные чаты, боты и чужие каналы пропускаются);
+#  • лимит рассылок в день (BC_DAILY_LIMIT);
+#  • если Telegram сообщает о спам-ограничении (PeerFlood) — рассылка сразу
+#    останавливается.
+bc = {"awaiting": False, "text": None, "entities": None, "task": None, "stop": False}
+
+
+def bc_today_count() -> int:
+    data = load_json(BC_STATE_FILE, {})
+    return data.get("count", 0) if data.get("date") == datetime.now(TZ).date().isoformat() else 0
+
+
+def bc_inc_today() -> None:
+    save_json(BC_STATE_FILE, {"date": datetime.now(TZ).date().isoformat(), "count": bc_today_count() + 1})
+
+
+async def bc_targets():
+    """(название папки, [(entity, title)], [пропущенные])."""
+    fid = settings().get("bc_folder_id")
+    if fid is None:
+        raise RuntimeError("Папка для рассылки не выбрана.")
+    for f_id, title, peers in await list_folders():
+        if f_id == fid:
+            break
+    else:
+        raise RuntimeError("Папка для рассылки больше не существует. Выберите заново.")
+    targets, skipped = [], []
+    for peer in peers:
+        try:
+            entity = await user.get_entity(peer)
+        except Exception:
+            continue
+        name = utils.get_display_name(entity) or str(entity.id)
+        if isinstance(entity, types.User):
+            skipped.append(f"{name} (личный чат/бот)")
+        elif isinstance(entity, types.Channel) and entity.broadcast and not (entity.creator or entity.admin_rights):
+            skipped.append(f"{name} (канал, писать нельзя)")
+        else:
+            targets.append((entity, name))
+    return title, targets, skipped
+
+
+async def bc_choose_folder(event):
+    folders = await list_folders()
+    rows = [[Button.inline(f"{t} ({len(p)} чатов)", data=f"bcfolder:{fid}".encode())]
+            for fid, t, p in folders]
+    await event.respond("📣 Выберите папку с группами для рассылки:", buttons=rows)
+
+
+async def bc_start(event):
+    if bc["task"] and not bc["task"].done():
+        await event.respond("📣 Рассылка уже идёт.",
+                            buttons=[[Button.inline("⛔ Остановить", data=b"bc:stop")]])
+        return
+    if "bc_folder_id" not in settings():
+        await bc_choose_folder(event)
+        return
+    await bc_ask_text(event.respond)
+
+
+async def bc_ask_text(reply):
+    try:
+        title, targets, _ = await bc_targets()
+    except RuntimeError as e:
+        await reply(f"❌ {e}", buttons=[[Button.inline("📁 Выбрать папку рассылки", data=b"bc:folder")]])
+        return
+    bc["awaiting"] = True
+    await reply(
+        f"📣 Рассылка в папку «{title}» — групп: {len(targets)}.\n"
+        f"Сегодня рассылок: {bc_today_count()} из {BC_DAILY_LIMIT}.\n\n"
+        "✍️ Пришлите текст запроса одним сообщением.",
+        buttons=[[Button.inline("📁 Сменить папку", data=b"bc:folder"),
+                  Button.inline("❌ Отмена", data=b"bc:cancel")]],
+    )
+
+
+async def bc_got_text(event):
+    bc["awaiting"] = False
+    bc["text"] = event.message.message
+    bc["entities"] = event.message.entities
+    try:
+        title, targets, skipped = await bc_targets()
+    except RuntimeError as e:
+        await event.respond(f"❌ {e}")
+        return
+    avg = (BC_DELAY_MIN + BC_DELAY_MAX) / 2 + 4
+    minutes = max(1, round(len(targets) * avg / 60))
+    text = (f"📣 Проверьте перед отправкой\n\n"
+            f"Папка: {title}\nГрупп: {len(targets)}\n"
+            f"Займёт примерно {minutes} мин (пауза {BC_DELAY_MIN:.0f}–{BC_DELAY_MAX:.0f} сек между группами)\n"
+            f"Сегодня рассылок: {bc_today_count()} из {BC_DAILY_LIMIT}")
+    if skipped:
+        text += "\n\nБудут пропущены: " + ", ".join(skipped)
+    text += "\n\nТекст — в сообщении ниже 👇"
+    await event.respond(text)
+    await event.respond(bc["text"], formatting_entities=bc["entities"],
+                        buttons=[[Button.inline("✅ Отправить", data=b"bc:send"),
+                                  Button.inline("❌ Отмена", data=b"bc:cancel")]])
+
+
+async def bc_run(status):
+    try:
+        await _bc_run(status)
+    except Exception as e:
+        log.exception("Рассылка")
+        await bot.send_message(OWNER_ID, f"❌ Ошибка рассылки: {e}", buttons=KEYBOARD)
+
+
+async def _bc_run(status):
+    title, targets, skipped = await bc_targets()
+    ok, failed, aborted = 0, [], None
+    total = len(targets)
+    for i, (entity, name) in enumerate(targets, 1):
+        if bc["stop"]:
+            aborted = "Остановлено вами."
+            break
+        try:
+            await status.edit(f"📣 Рассылка: {i}/{total} — {name}\nОтправлено: {ok}",
+                              buttons=[[Button.inline("⛔ Остановить", data=b"bc:stop")]])
+        except Exception:
+            pass
+        try:
+            async with user.action(entity, "typing"):
+                await asyncio.sleep(random.uniform(2, 5))
+            await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
+            ok += 1
+        except PeerFloodError:
+            aborted = ("Telegram временно ограничил отправку сообщений с вашего аккаунта "
+                       "(спам-фильтр). Рассылка остановлена — не повторяйте её сегодня.")
+            break
+        except FloodWaitError as e:
+            if e.seconds > 600:
+                aborted = f"Telegram попросил подождать {e.seconds // 60} мин. Рассылка остановлена."
+                break
+            await asyncio.sleep(e.seconds + 5)
+            failed.append(f"{name} (лимит Telegram, пропущено)")
+        except SlowModeWaitError as e:
+            failed.append(f"{name} (медленный режим, можно через {e.seconds // 60 + 1} мин)")
+        except (ChatWriteForbiddenError, UserBannedInChannelError, ChatAdminRequiredError,
+                ChatRestrictedError, ChatSendPlainForbiddenError, ChannelPrivateError):
+            failed.append(f"{name} (нет прав писать)")
+        except Exception as e:
+            log.exception("Рассылка: %s", name)
+            failed.append(f"{name} ({e.__class__.__name__})")
+        if i < total:
+            pause = random.uniform(BC_DELAY_MIN, BC_DELAY_MAX)
+            while pause > 0 and not bc["stop"]:
+                await asyncio.sleep(min(1, pause))
+                pause -= 1
+    if ok:
+        bc_inc_today()
+    report = f"📣 Рассылка в «{title}» завершена.\n✅ Отправлено: {ok} из {total}"
+    if aborted:
+        report += f"\n\n⛔ {aborted}"
+    if failed:
+        report += "\n\n⚠️ Не отправлено:\n" + "\n".join(f"• {x}" for x in failed)
+    if skipped:
+        report += "\n\nПропущены: " + ", ".join(skipped)
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    await bot.send_message(OWNER_ID, report, buttons=KEYBOARD)
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^bcfolder:(\d+)$"))
+@owner_only
+async def on_bc_folder(event):
+    fid = int(event.pattern_match.group(1))
+    for f_id, title, _ in await list_folders():
+        if f_id == fid:
+            update_settings(bc_folder_id=fid, bc_folder_title=title)
+            await event.edit(f"✅ Папка рассылки: «{title}»")
+            await bc_ask_text(event.respond)
+            return
+    await event.answer("Папка не найдена", alert=True)
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^bc:(send|cancel|stop|folder)$"))
+@owner_only
+async def on_bc_action(event):
+    action = event.pattern_match.group(1).decode()
+    if action == "folder":
+        bc["awaiting"] = False
+        await bc_choose_folder(event)
+    elif action == "cancel":
+        bc.update(awaiting=False, text=None, entities=None)
+        await event.edit("❌ Рассылка отменена.")
+    elif action == "stop":
+        bc["stop"] = True
+        await event.answer("Останавливаю после текущего чата…")
+    elif action == "send":
+        if not bc["text"]:
+            await event.answer("Текст не найден, начните заново: 📣 Рассылка", alert=True)
+            return
+        if bc["task"] and not bc["task"].done():
+            await event.answer("Рассылка уже идёт", alert=True)
+            return
+        if bc_today_count() >= BC_DAILY_LIMIT:
+            await event.edit(f"⛔ Сегодня уже {BC_DAILY_LIMIT} рассылок — это дневной лимит "
+                             "для защиты аккаунта. Попробуйте завтра.")
+            return
+        try:
+            await event.edit(buttons=None)
+        except Exception:
+            pass
+        status = await event.respond("📣 Начинаю рассылку…")
+        bc["stop"] = False
+        bc["task"] = asyncio.create_task(bc_run(status))
+
 
 
 # ======================= запуск =======================
