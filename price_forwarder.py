@@ -697,7 +697,8 @@ async def on_bc_action(event):
 
 # ======================= ответы на рассылку =======================
 # Как бот решает, что личное сообщение — ответ на ваш запрос:
-#   1) с окончания последней рассылки прошло не больше RESPONSE_DM_MINUTES минут;
+#   1) человек НАЧАЛ писать не позже RESPONSE_DM_MINUTES минут после окончания
+#      рассылки (дальше его сообщения, например фото, пересылаются ещё до часа);
 #   2) пишет человек, а не бот;
 #   3) И выполняется хотя бы одно:
 #      • этот человек состоит хотя бы в одной группе, куда ушла рассылка
@@ -766,13 +767,16 @@ async def on_private_message(event):
         if not logs or not BOT_USERNAME:
             return
         last = max(logs, key=lambda r: r["ts"])
-        if datetime.now(timezone.utc).timestamp() - last.get("last_ts", last["ts"]) > RESPONSE_DM_MINUTES * 60:
-            return  # после последней рассылки прошло слишком много времени
         sender = await event.get_sender()
         if sender is None or getattr(sender, "bot", False) or getattr(sender, "is_self", False):
             return
         key = (last["id"], sender.id)
         first_time = key not in dm_verdict
+        passed = datetime.now(timezone.utc).timestamp() - last.get("last_ts", last["ts"])
+        if first_time and passed > RESPONSE_DM_MINUTES * 60:
+            return  # новый собеседник написал слишком поздно после рассылки
+        if not first_time and passed > 3600:
+            return  # уже признанный отклик: пересылаем его сообщения не дольше часа
         if first_time:
             dm_verdict[key] = await why_response(sender, last, event.message.id)
         reason = dm_verdict[key]
