@@ -72,7 +72,7 @@ FORWARD_DELAY = float(os.environ.get("FORWARD_DELAY", "1.5"))
 # Рассылка: случайная пауза между чатами и лимит рассылок в день (защита аккаунта)
 BC_DELAY_MIN = float(os.environ.get("BROADCAST_DELAY_MIN", "2"))
 BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "3"))
-BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "10"))
+BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "50"))
 
 SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, последний запуск
 STATE_FILE = BASE_DIR / "sent_today.json"      # что уже переслано сегодня
