@@ -18,7 +18,7 @@
   📣 Рассылка          – отправить ваш текст во все группы отдельной папки
                           (с паузой ~3 сек между чатами)
                           После рассылки все личные сообщения вам (в течение
-                          RESPONSE_DM_HOURS часов) пересылаются в бота-пульта
+                          RESPONSE_DM_MINUTES минут) пересылаются в бота-пульта
   ⭐ Особые каналы      – каналы, из которых при КАЖДОМ нажатии пересылается
                           вся история целиком (например, прайс друзей)
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
@@ -76,8 +76,8 @@ FORWARD_DELAY = float(os.environ.get("FORWARD_DELAY", "1.5"))
 BC_DELAY_MIN = float(os.environ.get("BROADCAST_DELAY_MIN", "2"))
 BC_DELAY_MAX = float(os.environ.get("BROADCAST_DELAY_MAX", "3"))
 BC_DAILY_LIMIT = int(os.environ.get("BROADCAST_DAILY_LIMIT", "50"))
-# Личные сообщения считаются ответом на рассылку, если пришли в течение N часов после неё
-RESPONSE_DM_HOURS = float(os.environ.get("RESPONSE_DM_HOURS", "6"))
+# Личные сообщения считаются ответом на рассылку, если пришли в течение N минут после неё
+RESPONSE_DM_MINUTES = float(os.environ.get("RESPONSE_DM_MINUTES", "15"))
 
 SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, последний запуск
 STATE_FILE = BASE_DIR / "sent_today.json"      # что уже переслано сегодня
@@ -307,7 +307,7 @@ async def on_start(event):
         f"{BTN_STATUS} — текущие настройки\n\n"
         f"{BTN_BROADCAST} — разослать ваш текст (например, запрос товара) "
         "во все группы отдельной папки. После рассылки личные сообщения "
-        f"вам в течение {RESPONSE_DM_HOURS:g} ч я буду пересылать сюда",
+        f"вам в течение {RESPONSE_DM_MINUTES:g} мин я буду пересылать сюда",
         buttons=KEYBOARD,
     )
     if "folder_id" not in settings():
@@ -607,6 +607,7 @@ async def _bc_run(status):
             sent_msg = await user.send_message(entity, bc["text"], formatting_entities=bc["entities"])
             ok += 1
             record["sent"][str(utils.get_peer_id(entity))] = sent_msg.id
+            record["last_ts"] = datetime.now(timezone.utc).timestamp()  # отсчёт окна откликов
             bc_log_save(record)
         except PeerFloodError:
             aborted = ("Telegram временно ограничил отправку сообщений с вашего аккаунта "
@@ -696,7 +697,7 @@ async def on_bc_action(event):
 
 # ======================= ответы на рассылку =======================
 # Как бот решает, что личное сообщение — ответ на ваш запрос:
-#   1) с последней рассылки прошло не больше RESPONSE_DM_HOURS часов;
+#   1) с окончания последней рассылки прошло не больше RESPONSE_DM_MINUTES минут;
 #   2) пишет человек, а не бот;
 #   3) И выполняется хотя бы одно:
 #      • этот человек состоит хотя бы в одной группе, куда ушла рассылка
@@ -765,7 +766,7 @@ async def on_private_message(event):
         if not logs or not BOT_USERNAME:
             return
         last = max(logs, key=lambda r: r["ts"])
-        if datetime.now(timezone.utc).timestamp() - last["ts"] > RESPONSE_DM_HOURS * 3600:
+        if datetime.now(timezone.utc).timestamp() - last.get("last_ts", last["ts"]) > RESPONSE_DM_MINUTES * 60:
             return  # после последней рассылки прошло слишком много времени
         sender = await event.get_sender()
         if sender is None or getattr(sender, "bot", False) or getattr(sender, "is_self", False):
