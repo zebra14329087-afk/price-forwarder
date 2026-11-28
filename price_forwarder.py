@@ -30,6 +30,8 @@
   📁 Выбрать папку      – выбрать папку Telegram с чатами поставщиков
   ℹ️ Статус             – текущие настройки и последний запуск
   🔄 Обновить бота      – скачать новую версию с GitHub и перезапуститься
+  🛡 Защита сервера     – в «Статусе»: включить fail2ban (блокировка подбора
+                          пароля) и автообновления безопасности
 
 Бот сам сообщает о сбоях: о перезапуске программы и о том, что вход в
 аккаунт слетел (тогда нужно войти заново — бот пришлёт инструкцию).
@@ -572,6 +574,7 @@ async def on_button(event):
         await event.respond(menu_text, buttons=rows)
     elif text == BTN_STATUS:
         s = settings()
+        prot_ok, prot_text = await asyncio.to_thread(protection_status)
         await event.respond(
             f"📁 Папка: {s.get('folder_title', 'не выбрана')}\n"
             f"⭐ Особых каналов: {len(s.get('special', []))}\n"
@@ -581,9 +584,17 @@ async def on_button(event):
             f"рассылок сегодня: {bc_today_count()} из {BC_DAILY_LIMIT}\n"
             f"🕒 Последний запуск: {s.get('last_run', 'ещё не было')}\n"
             f"Часовой пояс: {TZ.key}\n"
-            f"Версия бота: {VERSION}",
+            f"Версия бота: {VERSION}\n"
+            f"🛡 Защита сервера: {prot_text}",
             buttons=kb(),
         )
+        if not prot_ok:
+            await event.respond(
+                "🛡 Защита сервера не включена. Включить блокировку подбора пароля "
+                "(fail2ban) и автообновления безопасности? Займёт 1–2 минуты, "
+                "бот при этом продолжит работать.",
+                buttons=[[Button.inline("🛡 Включить защиту", data=b"harden")]],
+            )
     elif text in (BTN_FRESH, BTN_CHECK):
         ui["mode"] = "fwd"
         mode = "fresh" if text == BTN_FRESH else "check"
@@ -1043,6 +1054,58 @@ async def on_update(event):
     await asyncio.sleep(1)
     await user.disconnect()
     await bot.disconnect()
+
+
+# ======================= защита сервера =======================
+HARDEN_URL = f"https://raw.githubusercontent.com/{UPDATE_REPO}/main/harden.sh"
+
+
+def protection_status():
+    """(включена ли, текст для «Статуса»)."""
+    if not shutil.which("fail2ban-client"):
+        return False, "не включена"
+    try:
+        r = subprocess.run(["fail2ban-client", "status", "sshd"], capture_output=True,
+                           text=True, timeout=15)
+    except Exception:
+        return False, "не отвечает"
+    if r.returncode != 0:
+        return False, "fail2ban установлен, но не работает"
+    nums = {}
+    for line in r.stdout.splitlines():
+        for key in ("Currently banned", "Total banned"):
+            if key in line:
+                nums[key] = line.split(":")[-1].strip()
+    return True, (f"включена ✅ (сейчас заблокировано IP: {nums.get('Currently banned', '?')}, "
+                  f"всего блокировок: {nums.get('Total banned', '?')})")
+
+
+def run_harden() -> tuple:
+    script = http_get(HARDEN_URL)
+    r = subprocess.run(["bash", "-s"], input=script, capture_output=True, timeout=900)
+    out = (r.stdout + r.stderr).decode("utf-8", "replace")
+    return r.returncode == 0 and "PROTECTION OK" in out, out.strip()[-700:]
+
+
+@bot.on(events.CallbackQuery(pattern=rb"^harden$"))
+@owner_only
+async def on_harden(event):
+    await event.edit("🛡 Включаю защиту сервера… (1–2 минуты)")
+    try:
+        ok, out = await asyncio.to_thread(run_harden)
+    except Exception as e:
+        ok, out = False, str(e)
+    if ok:
+        _, text = await asyncio.to_thread(protection_status)
+        await event.edit(
+            f"✅ Защита сервера включена: {text}\n\n"
+            "• 5 неверных паролей за 10 минут → IP блокируется на час, повторно — дольше (до недели).\n"
+            "• Обновления безопасности Ubuntu ставятся автоматически.\n\n"
+            "Если вы сами 5 раз ошибётесь с паролем, ваш IP тоже заблокируется на час. "
+            "Тогда войдите через «Консоль» FirstVDS и выполните: fail2ban-client unban --all"
+        )
+    else:
+        await event.edit(f"❌ Не получилось включить защиту.\n\n{out}")
 
 
 # ======================= запуск =======================
