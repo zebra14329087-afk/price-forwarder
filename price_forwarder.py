@@ -114,6 +114,7 @@ log = logging.getLogger("prices")
 user = TelegramClient(str(BASE_DIR / "user"), API_ID, API_HASH)     # ваш аккаунт
 bot = TelegramClient(str(BASE_DIR / "bot"), API_ID, API_HASH)       # бот-пульт
 run_lock = asyncio.Lock()
+fwd_stop = {"flag": False}  # кнопка «⛔ Остановить» во время пересылки
 OWNER_ID = None      # id вашего аккаунта; бот отвечает только вам
 ACCOUNT_OK = True    # False — вход в аккаунт слетел, нужна повторная авторизация
 VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:7]
@@ -262,7 +263,11 @@ async def run(mode: str, progress=None) -> str:
     target = await user.get_input_entity(PARSER_BOT)
 
     total, lines, restricted, stale = 0, [], [], []
+    stopped = False
     for i, peer in enumerate(peers, 1):
+        if fwd_stop["flag"]:
+            stopped = True
+            break
         try:
             entity = await user.get_entity(peer)
         except Exception as e:
@@ -288,19 +293,31 @@ async def run(mode: str, progress=None) -> str:
         if getattr(entity, "noforwards", False):
             restricted.append(title)
 
+        done = len(msgs)
         if mode != "check":
+            done = 0
             for j in range(0, len(msgs), 100):
+                if fwd_stop["flag"]:
+                    stopped = True
+                    break
                 batch = msgs[j:j + 100]
                 await forward_batch(target, entity, title, batch)
+                done += len(batch)
                 sent.update(msg_key(chat_id, m) for m in batch)
                 save_json(STATE_FILE, {"date": today, "keys": sorted(sent)})
                 await asyncio.sleep(FORWARD_DELAY)
 
-        total += len(msgs)
-        lines.append(f"• {'⭐ ' if is_special else ''}{title}: {len(msgs)}")
+        if done:
+            total += done
+            lines.append(f"• {'⭐ ' if is_special else ''}{title}: {done}")
+        if stopped:
+            break
 
     verb = "Будет переслано" if mode == "check" else "Переслано"
     text = f"📁 {folder_title} · {now:%d.%m %H:%M}\n{verb} сообщений: {total}"
+    if stopped:
+        text = ("⛔ Остановлено вами. Пройдены не все чаты — оставшееся уйдёт "
+                "при следующем «📦 Переслать свежие».\n\n" + text)
     if lines:
         text += "\n\n" + "\n".join(lines)
     else:
@@ -527,6 +544,16 @@ async def on_reset(event):
         await event.edit("Отменено, память не тронута.")
 
 
+@bot.on(events.CallbackQuery(pattern=rb"^fwd:stop$"))
+@owner_only
+async def on_fwd_stop(event):
+    if not run_lock.locked():
+        await event.answer("Пересылка уже завершена.")
+        return
+    fwd_stop["flag"] = True
+    await event.answer("Останавливаю после текущего чата…")
+
+
 @bot.on(events.CallbackQuery(pattern=rb"^folder:(\d+)$"))
 @owner_only
 async def on_folder_chosen(event):
@@ -619,11 +646,13 @@ async def on_button(event):
             await event.respond("⏳ Уже выполняется, подождите…")
             return
         async with run_lock:
-            status = await event.respond("🔄 Начинаю…")
+            fwd_stop["flag"] = False
+            stop_btn = [[Button.inline("⛔ Остановить", data=b"fwd:stop")]]
+            status = await event.respond("🔄 Начинаю…", buttons=stop_btn)
 
             async def progress(t):
                 try:
-                    await status.edit(t)
+                    await status.edit(t, buttons=stop_btn)
                 except Exception:
                     pass
 
