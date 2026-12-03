@@ -15,7 +15,8 @@
 Кнопки режимов:
   📦 Переслать свежие   – сообщения, отправленные или изменённые сегодня
                           (повторно за день не шлёт, но если прайс снова
-                          изменили — перешлёт новую версию)
+                          изменили — перешлёт новую версию). Команды вроде
+                          /start и сообщения ботов не пересылаются
   👀 Проверить          – показать, что будет переслано, ничего не отправляя
   🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
                           «📦 Переслать свежие» отправит всё сегодняшнее
@@ -49,6 +50,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -181,8 +183,23 @@ def msg_key(chat_id: int, m) -> str:
     return f"{chat_id}:{m.id}:{int((m.edit_date or m.date).timestamp())}"
 
 
+COMMAND_RE = re.compile(r"^/[A-Za-z0-9_]+(@\w+)?(\s|$)")  # /start, /price@some_bot …
+
+
+def is_command(text: str) -> bool:
+    return bool(COMMAND_RE.match((text or "").strip()))
+
+
+def from_bot(m) -> bool:
+    """Сообщение написал бот или оно отправлено через инлайн-бота."""
+    return bool(getattr(m, "via_bot_id", None) or getattr(getattr(m, "sender", None), "bot", False))
+
+
 def is_text_message(m) -> bool:
-    return m is not None and m.action is None and bool(m.message)
+    """Подходит для пересылки: есть текст, не служебное, не команда (/start и т.п.)
+    и не сообщение бота."""
+    return (m is not None and m.action is None and bool(m.message)
+            and not is_command(m.message) and not from_bot(m))
 
 
 async def all_messages(entity):
@@ -949,6 +966,8 @@ async def on_private_message(event):
         sender = await event.get_sender()
         if sender is None or getattr(sender, "bot", False) or getattr(sender, "is_self", False):
             return
+        if is_command(event.message.message):
+            return  # команды вроде /start — не отклик
         key = (last["id"], sender.id)
         first_time = key not in dm_verdict
         passed = datetime.now(timezone.utc).timestamp() - last.get("last_ts", last["ts"])
