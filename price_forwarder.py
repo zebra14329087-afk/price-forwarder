@@ -21,6 +21,8 @@
   🧹 Сбросить память   – забыть, что уже переслано сегодня; следующее
                           «📦 Переслать свежие» отправит всё сегодняшнее
   🚫 Исключения        – каналы, которые НЕ пересылаются вообще
+  📊 Отчёт за день      – CSV-файлы со всем, что переслано за сегодня
+                          (после каждой пересылки такие файлы приходят сами)
   📣 Рассылка          – отправить ваш текст или фото с подписью во все группы
                           отдельной папки (с паузой ~3 сек между чатами);
                           группы можно временно исключить из рассылки
@@ -44,6 +46,7 @@
 """
 
 import asyncio
+import csv
 import hashlib
 import io
 import json
@@ -107,6 +110,7 @@ SETTINGS_FILE = BASE_DIR / "settings.json"     # выбранная папка, 
 STATE_FILE = BASE_DIR / "sent_today.json"      # что уже переслано сегодня
 BC_STATE_FILE = BASE_DIR / "broadcast_today.json"  # сколько рассылок сделано сегодня
 BC_LOG_FILE = BASE_DIR / "broadcasts.json"         # недавние рассылки (куда и какие сообщения ушли)
+REPORTS_DIR = BASE_DIR / "reports"                 # CSV-отчёты о пересланном (хранятся 30 дней)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("prices")
@@ -248,8 +252,88 @@ async def forward_batch(target, entity, title: str, msgs) -> int:
         return len(msgs)
 
 
-async def run(mode: str, progress=None) -> str:
-    """mode: 'fresh' — переслать новое за сегодня, 'check' — только показать."""
+# ======================= отчёты о пересланном (CSV) =======================
+# После каждой пересылки бот присылает два файла (открываются в Excel):
+#   …_сообщения.csv — одна строка на каждое пересланное сообщение;
+#   …_позиции.csv   — каждое сообщение построчно: одна строка = одна позиция.
+# Те же строки дописываются в файлы за день — их присылает «📊 Отчёт за день».
+MSG_COLUMNS = ["Время пересылки", "Поставщик", "Тип канала", "Новое/изменённое",
+               "Опубликовано", "Изменено", "Строк в сообщении", "Ссылка", "Текст сообщения"]
+POS_COLUMNS = ["Время пересылки", "Поставщик", "Ссылка на сообщение", "№ строки",
+               "Позиция (строка прайса)", "Есть число, похожее на цену"]
+PRICE_RE = re.compile(r"\d[\d\s.,]{2,}\d|\d+\s?[кk]\b", re.IGNORECASE)
+
+
+def tg_link(entity, msg_id: int) -> str:
+    if getattr(entity, "username", None):
+        return f"https://t.me/{entity.username}/{msg_id}"
+    if isinstance(entity, types.Channel):
+        return f"https://t.me/c/{entity.id}/{msg_id}"
+    return ""  # у старых обычных групп ссылок на сообщения нет
+
+
+def local_time(dt) -> str:
+    return dt.astimezone(TZ).strftime("%d.%m.%Y %H:%M") if dt else ""
+
+
+def report_rows(sent_at: str, title: str, entity, m, is_special: bool, day_start_utc):
+    """(строка для «сообщений», [строки для «позиций»])."""
+    link = tg_link(entity, m.id)
+    lines = [ln.strip() for ln in (m.message or "").splitlines()]
+    lines = [ln for ln in lines if re.search(r"[\w]", ln)]  # без пустых и строк из одних символов
+    if m.date >= day_start_utc:
+        kind = "новое"
+    elif m.edit_date:
+        kind = "изменено сегодня"
+    else:
+        kind = "старое (особый канал)"
+    msg_row = [sent_at, title, "⭐ особый" if is_special else "обычный", kind,
+               local_time(m.date), local_time(m.edit_date), len(lines), link, m.message]
+    pos_rows = [[sent_at, title, link, n, ln, "да" if PRICE_RE.search(ln) else "нет"]
+                for n, ln in enumerate(lines, 1)]
+    return msg_row, pos_rows
+
+
+def write_csv(path: Path, columns, rows, append: bool = False) -> None:
+    """CSV для Excel: UTF-8 с BOM и разделитель «;» — русские буквы открываются без настроек."""
+    new = not (append and path.exists())
+    with open(path, "a" if append else "w", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+        w = csv.writer(f, delimiter=";")
+        if new:
+            w.writerow(columns)
+        w.writerows(rows)
+
+
+def save_reports(now: datetime, msg_rows, pos_rows):
+    """Пишет файлы этой пересылки и дописывает дневные. Возвращает пути файлов пересылки."""
+    REPORTS_DIR.mkdir(exist_ok=True)
+    border = now.timestamp() - 30 * 86400  # старше 30 дней — удаляем
+    for f in REPORTS_DIR.glob("*.csv"):
+        if f.stat().st_mtime < border:
+            f.unlink(missing_ok=True)
+    stamp = now.strftime("%Y-%m-%d_%H-%M-%S")
+    run_msgs = REPORTS_DIR / f"пересылка_{stamp}_сообщения.csv"
+    run_pos = REPORTS_DIR / f"пересылка_{stamp}_позиции.csv"
+    write_csv(run_msgs, MSG_COLUMNS, msg_rows)
+    write_csv(run_pos, POS_COLUMNS, pos_rows)
+    day = now.date().isoformat()
+    write_csv(REPORTS_DIR / f"день_{day}_сообщения.csv", MSG_COLUMNS, msg_rows, append=True)
+    write_csv(REPORTS_DIR / f"день_{day}_позиции.csv", POS_COLUMNS, pos_rows, append=True)
+    return [run_msgs, run_pos]
+
+
+def day_reports():
+    day = datetime.now(TZ).date().isoformat()
+    files = [REPORTS_DIR / f"день_{day}_сообщения.csv", REPORTS_DIR / f"день_{day}_позиции.csv"]
+    return [f for f in files if f.exists()]
+
+
+
+async def run(mode: str, progress=None, report_files=None) -> str:
+    """mode: 'fresh' — переслать новое за сегодня, 'check' — только показать.
+    report_files — список, куда добавляются пути CSV-отчётов этой пересылки."""
+    if report_files is None:
+        report_files = []
     now = datetime.now(TZ)
     today = now.date().isoformat()
     day_start_utc = datetime.combine(now.date(), time.min, tzinfo=TZ).astimezone(timezone.utc)
@@ -263,6 +347,8 @@ async def run(mode: str, progress=None) -> str:
     target = await user.get_input_entity(PARSER_BOT)
 
     total, lines, restricted, stale = 0, [], [], []
+    msg_rows, pos_rows = [], []
+    sent_at = now.strftime("%d.%m.%Y %H:%M")
     stopped = False
     for i, peer in enumerate(peers, 1):
         if fwd_stop["flag"]:
@@ -303,6 +389,10 @@ async def run(mode: str, progress=None) -> str:
                 batch = msgs[j:j + 100]
                 await forward_batch(target, entity, title, batch)
                 done += len(batch)
+                for m in batch:
+                    mr, pr = report_rows(sent_at, title, entity, m, is_special, day_start_utc)
+                    msg_rows.append(mr)
+                    pos_rows.extend(pr)
                 sent.update(msg_key(chat_id, m) for m in batch)
                 save_json(STATE_FILE, {"date": today, "keys": sorted(sent)})
                 await asyncio.sleep(FORWARD_DELAY)
@@ -334,6 +424,12 @@ async def run(mode: str, progress=None) -> str:
                  "с подписью «Переслано от: …»: " + ", ".join(restricted))
     if mode != "check":
         update_settings(last_run=f"{now:%d.%m %H:%M}, переслано {total}")
+        if msg_rows:
+            try:
+                report_files.extend(save_reports(now, msg_rows, pos_rows))
+                text += f"\n\n📊 Отчёт: сообщений {len(msg_rows)}, позиций {len(pos_rows)} — файлы ниже."
+            except Exception:
+                log.exception("Не удалось сохранить отчёт")
     return text
 
 
@@ -354,6 +450,7 @@ BTN_BACK = "⬅️ Главное меню"
 BTN_BC_NEW = "✍️ Новая рассылка"
 BTN_BC_EXCLUDE = "🚫 Исключить группы"
 BTN_BC_FOLDER = "📁 Папка рассылки"
+BTN_REPORT = "📊 Отчёт за день"
 
 MAIN_KB = [
     [Button.text(BTN_MODE_FWD, resize=True), Button.text(BTN_MODE_BC)],
@@ -363,7 +460,7 @@ FWD_KB = [
     [Button.text(BTN_FRESH, resize=True)],
     [Button.text(BTN_CHECK), Button.text(BTN_RESET)],
     [Button.text(BTN_FOLDER), Button.text(BTN_SPECIAL)],
-    [Button.text(BTN_EXCLUDE)],
+    [Button.text(BTN_EXCLUDE), Button.text(BTN_REPORT)],
     [Button.text(BTN_BACK)],
 ]
 BC_KB = [
@@ -381,7 +478,7 @@ def kb():
 
 ALL_BUTTONS = {BTN_FRESH, BTN_CHECK, BTN_FOLDER, BTN_STATUS, BTN_SPECIAL, BTN_RESET,
                BTN_EXCLUDE, BTN_UPDATE, BTN_MODE_FWD, BTN_MODE_BC, BTN_BACK,
-               BTN_BC_NEW, BTN_BC_EXCLUDE, BTN_BC_FOLDER}
+               BTN_BC_NEW, BTN_BC_EXCLUDE, BTN_BC_FOLDER, BTN_REPORT}
 
 
 def owner_only(handler):
@@ -431,7 +528,8 @@ async def show_fwd(event):
         f"{BTN_RESET} — забыть, что уже переслано сегодня\n"
         f"{BTN_FOLDER} — папка с чатами поставщиков\n"
         f"{BTN_SPECIAL} — каналы, из которых каждый раз пересылается вся история\n"
-        f"{BTN_EXCLUDE} — каналы, которые не пересылаются вообще",
+        f"{BTN_EXCLUDE} — каналы, которые не пересылаются вообще\n"
+        f"{BTN_REPORT} — таблицы (CSV для Excel) со всем, что переслано за сегодня",
         buttons=kb(),
     )
     if "folder_id" not in settings():
@@ -599,6 +697,15 @@ async def on_button(event):
     elif text == BTN_FOLDER:
         ui["mode"] = "fwd"
         await send_folder_choice(event)
+    elif text == BTN_REPORT:
+        ui["mode"] = "fwd"
+        files = day_reports()
+        if not files:
+            await event.respond("📊 Сегодня ещё ничего не пересылалось — отчёта нет.", buttons=kb())
+        else:
+            await event.respond("📊 Всё, что переслано за сегодня (открываются в Excel):", buttons=kb())
+            for f in files:
+                await event.respond(file=str(f), force_document=True)
     elif text == BTN_RESET:
         ui["mode"] = "fwd"
         await event.respond(
@@ -657,12 +764,15 @@ async def on_button(event):
                     pass
 
             try:
-                result = await run(mode, progress)
+                files = []
+                result = await run(mode, progress, files)
             except Exception as e:
                 log.exception("Ошибка")
                 result = f"❌ {e}"
             await status.delete()
             await event.respond(result, buttons=kb())
+            for f in files:
+                await event.respond(file=str(f), force_document=True)
     elif not text.startswith("/"):
         await event.respond("Не понял. Выберите действие кнопками внизу 👇", buttons=kb())
 
